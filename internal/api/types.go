@@ -62,4 +62,6 @@ type Status struct {
 	Control []ControlPlane `json:"control"`
 	Nodes   []NodeStatus   `json:"nodes"`
 	Tasks   []TaskStatus   `json:"tasks"`
+	// Volumes maps each volume to its node.
+	Volumes map[string]string `json:"volumes"`
 }

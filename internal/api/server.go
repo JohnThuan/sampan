@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -48,6 +49,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /raft", s.auth(s.Cluster.Receive))
 	mux.HandleFunc("POST /control", s.auth(s.addControl))
 	mux.HandleFunc("DELETE /control/{id}", s.auth(s.removeControl))
+	mux.HandleFunc("DELETE /volumes/{name}", s.auth(s.freeVolume))
 	mux.HandleFunc("GET /secrets", s.auth(s.listSecrets))
 	mux.HandleFunc("PUT /secrets/{name...}", s.auth(s.setSecret))
 	mux.HandleFunc("DELETE /secrets/{name...}", s.auth(s.dropSecret))
@@ -96,6 +98,19 @@ func (s *Server) submitJob(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	jobs, err := s.Cluster.Store.Jobs()
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	for _, other := range jobs {
+		for _, v := range other.VolumeNames() {
+			if other.Name != job.Name && slices.Contains(job.VolumeNames(), v) {
+				http.Error(w, fmt.Sprintf("job %s already uses volume %s", other.Name, v), http.StatusConflict)
+				return
+			}
+		}
+	}
 	s.save(w, state.Cmd{Op: state.SaveJob, Job: &job, At: time.Now()})
 }
 
@@ -122,6 +137,13 @@ func check(j state.Job) error {
 		return fmt.Errorf("a health path needs a port and must start with /")
 	case j.Singleton && j.Replicas > 1:
 		return fmt.Errorf("a singleton can only have one replica")
+	case len(j.Volumes) > 0 && !j.Singleton:
+		return fmt.Errorf("a job with volumes has to be a singleton, so two copies never write to one")
+	}
+	for _, v := range j.Volumes {
+		if name, path, _ := strings.Cut(v, ":"); !validName.MatchString(name) || !strings.HasPrefix(path, "/") {
+			return fmt.Errorf("bad volume %q: use name:/path", v)
+		}
 	}
 	for _, pair := range j.Secrets {
 		if variable, _, ok := strings.Cut(pair, "="); !ok || variable == "" {
@@ -240,7 +262,7 @@ func (s *Server) beat(req HeartbeatRequest, now time.Time) (HeartbeatResponse, [
 		env := append([]string{fmt.Sprintf("SAMPAN_EPOCH=%d", t.Seq)}, j.Env...)
 		spec := runtime.Spec{
 			ID: t.ID, Image: j.Image, Port: j.Port, CPU: j.CPU, MemMB: j.MemMB,
-			GPU: j.GPU, Health: j.Health, Singleton: j.Singleton, Env: env,
+			GPU: j.GPU, Health: j.Health, Singleton: j.Singleton, Env: env, Volumes: j.Volumes,
 		}
 		if t.State == state.Pending {
 			// Only when it's about to start, so secrets travel once.
@@ -273,6 +295,29 @@ func (s *Server) drain(on bool) http.HandlerFunc {
 		}
 		http.Error(w, fmt.Sprintf("no node named %q", r.PathValue("name")), http.StatusNotFound)
 	}
+}
+
+// freeVolume is for when a volume's node is gone for good. The job may then
+// start over, with an empty volume on another node.
+func (s *Server) freeVolume(w http.ResponseWriter, r *http.Request) {
+	if !s.leading(w) {
+		return
+	}
+	volumes, err := s.Cluster.Store.Volumes()
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	name := r.PathValue("name")
+	if volumes[name] == "" {
+		http.Error(w, fmt.Sprintf("no volume named %q", name), http.StatusNotFound)
+		return
+	}
+	if s.alive(volumes[name]) {
+		http.Error(w, fmt.Sprintf("%s is on %s, which is still up", name, volumes[name]), http.StatusConflict)
+		return
+	}
+	s.save(w, state.Cmd{Op: state.FreeVolume, ID: name, At: time.Now()})
 }
 
 func (s *Server) addControl(w http.ResponseWriter, r *http.Request) {
@@ -377,6 +422,10 @@ func (s *Server) status(w http.ResponseWriter, r *http.Request) {
 	}
 
 	out := Status{Nodes: []NodeStatus{}, Tasks: []TaskStatus{}}
+	if out.Volumes, err = s.Cluster.Store.Volumes(); err != nil {
+		fail(w, err)
+		return
+	}
 	for id, url := range s.Cluster.Members() {
 		out.Control = append(out.Control, ControlPlane{ID: id, URL: url, Leader: id == s.Cluster.ID()})
 	}

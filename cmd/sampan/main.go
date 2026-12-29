@@ -19,6 +19,7 @@ const usage = `usage:
   sampan status                              show nodes and tasks
   sampan drain <node>                        move everything off a node
   sampan undrain <node>                      let it take work again
+  sampan volume free <name>                  give up on a volume whose node is gone for good
   sampan secret set <name>                   save a secret, read from standard input
   sampan secret list
   sampan secret drop <name>
@@ -35,6 +36,7 @@ run flags:
   --gpu N          GPUs each copy needs
   --singleton      never run two copies at once
   --env K=V        environment variable, can be repeated
+  --volume N:/PATH keep /PATH on the node's disk as volume N, needs --singleton
   --secret K=NAME  environment variable from a secret, can be repeated
 
 A run replaces the whole job, so pass every flag each time.
@@ -76,6 +78,8 @@ func main() {
 		err = client.AddControl(number(os.Args[3]), os.Args[4])
 	case cmd == "control" && arg == "remove" && len(os.Args) == 4:
 		err = client.RemoveControl(number(os.Args[3]))
+	case cmd == "volume" && arg == "free" && len(os.Args) == 4:
+		err = client.FreeVolume(os.Args[3])
 	case cmd == "secret" && arg == "set" && len(os.Args) == 4:
 		err = client.SetSecret(os.Args[3], readSecret())
 	case cmd == "secret" && arg == "drop" && len(os.Args) == 4:
@@ -121,7 +125,7 @@ func number(s string) int {
 func run(client *api.Client, name string, args []string) error {
 	job := state.Job{Name: name}
 	var cpu float64
-	var env, secrets list
+	var env, secrets, volumes list
 	flags := flag.NewFlagSet("run", flag.ExitOnError)
 	flags.StringVar(&job.Image, "image", "", "")
 	flags.IntVar(&job.Replicas, "replicas", 1, "")
@@ -133,9 +137,10 @@ func run(client *api.Client, name string, args []string) error {
 	flags.BoolVar(&job.Singleton, "singleton", false, "")
 	flags.Var(&env, "env", "")
 	flags.Var(&secrets, "secret", "")
+	flags.Var(&volumes, "volume", "")
 	flags.Usage = func() { fmt.Println(usage) }
 	flags.Parse(args)
-	job.CPU, job.Env, job.Secrets = int(cpu*1000), env, secrets
+	job.CPU, job.Env, job.Secrets, job.Volumes = int(cpu*1000), env, secrets, volumes
 	return client.SubmitJob(job)
 }
 
@@ -167,6 +172,12 @@ func status(client *api.Client) error {
 	fmt.Fprintln(w, "\nTASK\tJOB\tNODE\tSTATE\tADDR")
 	for _, t := range st.Tasks {
 		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\n", t.ID, t.Job, t.Node, t.State, t.Addr)
+	}
+	if len(st.Volumes) > 0 {
+		fmt.Fprintln(w, "\nVOLUME\tNODE")
+		for name, node := range st.Volumes {
+			fmt.Fprintf(w, "%s\t%s\n", name, node)
+		}
 	}
 	return w.Flush()
 }

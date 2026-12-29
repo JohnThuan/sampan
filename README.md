@@ -63,6 +63,14 @@ The dashboard is at http://localhost:7070. No Docker? Add `-fake` to the agents 
 
 The control plane won't listen outside localhost unless `SAMPAN_TOKEN` is set. The token isn't encrypted on the way, so keep port 7070 on a private network.
 
+## Volumes
+
+```
+bin/sampan run db --image postgres:17 --singleton --volume pgdata:/var/lib/postgresql/data ...
+```
+
+The first start picks a node, and the job stays there with its data. If that node dies, the job waits for it to come back rather than starting somewhere else with nothing. If it's never coming back, `sampan volume free pgdata` lets it start over empty.
+
 ## Secrets and private images
 
 Give every control plane the same `SAMPAN_KEY` (make one with `openssl rand -hex 32`). Keep a copy somewhere safe, because without it the secrets are gone.
@@ -91,6 +99,6 @@ Only one changes at a time. Don't reuse the id of one you removed unless you del
 
 - The load balancer is a single point of failure.
 - With two of three control planes down, running tasks keep serving, but nothing new gets scheduled and singletons stop after 10 seconds. That one can't be fixed: without a majority, there's no telling whether the others are dead or just cut off. Run five to survive losing two.
-- No volumes.
+- Volumes live on one node's disk and aren't copied anywhere. A job with a volume can't move, and if its node dies for good, the data is gone. Back it up.
 - Secrets are encrypted in the database, but travel to the node over plain HTTP, and anyone who can run `docker inspect` there can read them. Plain `--env` values aren't encrypted at all.
 - On a full cluster, a rolling update stops an old copy before starting its replacement, one at a time. A job with one copy is down while that happens.

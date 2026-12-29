@@ -49,6 +49,10 @@ func (c *Client) RemoveControl(id int) error {
 	return c.do("DELETE", fmt.Sprintf("/control/%d", id), nil, nil)
 }
 
+func (c *Client) FreeVolume(name string) error {
+	return c.do("DELETE", "/volumes/"+url.PathEscape(name), nil, nil)
+}
+
 func (c *Client) SetSecret(name, value string) error {
 	return c.do("PUT", "/secrets/"+name, value, nil)
 }
