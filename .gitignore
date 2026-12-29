@@ -1,0 +1,4 @@
+*.db
+bin/
+deploy/token
+PROJECT.md

@@ -1,0 +1,64 @@
+# Raft
+
+Three control planes have to agree on what the cluster looks like, even when one dies or the network splits. Raft does that by keeping one list of changes, the log, identical on all of them. The code is in `internal/raft`, and follows the paper "In Search of an Understandable Consensus Algorithm".
+
+## Electing a leader (`election.go`)
+
+```
+tick 0    1: follower   2: follower   3: follower      all term 0
+tick 12   2 hears no leader for too long
+          2: candidate, term 1, votes for itself, asks 1 and 3
+tick 13   1: yes   3: yes
+tick 14   2 has a majority, so it's the leader
+          2 dies
+tick 31   3: candidate, term 2, asks 1 and 2
+tick 33   3 has 2 of 3 votes, so it's the leader
+```
+
+- **Terms** go up with every election, so an old message or an old leader is easy to spot.
+- **One vote per term.** Two leaders in one term would need two majorities, and any two majorities share a node that only voted once.
+- **Random timeouts,** or everyone would stand at the same moment, vote for themselves, and nobody would win.
+
+## Copying the log (`replicate.go`)
+
+```
+leader:    [1:a] [1:b] [2:c]
+follower:  [1:a] [1:x]              x came from a leader that died
+
+leader: "after entry 2 (term 1), add c"    entry 2 has the same term? then add it
+leader: "after entry 1 (term 1), add b c"  no match? go back and try again
+```
+
+An entry is **committed** once a majority has it on disk. Only then is it applied to SQLite.
+
+- **A candidate needs an up-to-date log to win.** A committed entry is on a majority, so at least one voter has it, and won't vote for anyone who doesn't.
+- **A leader only counts entries from its own term.** An older entry can be on a majority and still get replaced (figure 8 in the paper). That's why a new leader adds an empty entry right away.
+- **Vote and log are saved before replying.** If a node forgot its vote in a restart, it could vote twice.
+
+## How it's tested
+
+A node has no clock, network or goroutines, only `Tick` and `Step`. So a test can run a whole cluster in one loop, and the same seed gives the same run every time. etcd's Raft is built this way too.
+
+`TestRandomFailures` does 3,000 runs with crashes, splits, and lost, late and repeated messages. After every step it checks that no term has two leaders, and that nothing committed ever changes.
+
+## Learn it by breaking it
+
+Make one change, run `go test ./internal/raft`, and explain why it fails before you undo it. All of these get caught.
+
+| Break this | In |
+|---|---|
+| Set `free` to `true` | `onVoteRequest` |
+| Ignore `upToDate` | `onVoteRequest` |
+| Delete `n.saveVote()` | `onVoteRequest` |
+| Skip the `term != m.LogTerm` check | `onAppend` |
+| Use `n.last()` instead of `match` for `Commit` | `onAppend` |
+| Always cut and replace, even entries that match | `onAppend` |
+| Drop `n.log[index].Term == n.Term` | `advanceCommit` |
+
+Then delete the body of `election.go` and write it again yourself.
+
+## What's missing
+
+- **Snapshots:** the log is never shortened.
+- **Changing members:** the three control planes are fixed at startup.
+- **Pre-vote:** a node that was cut off comes back with a high term and forces a new election. It's harmless, but it costs about a second or two.

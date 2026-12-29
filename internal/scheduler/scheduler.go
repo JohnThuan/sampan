@@ -1,0 +1,144 @@
+package scheduler
+
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"log"
+	"sort"
+	"time"
+
+	"github.com/JohnThuan/sampan/internal/state"
+)
+
+const (
+	startTimeout = 60 * time.Second
+	crashWindow  = 10 * time.Minute
+	maxBackoff   = time.Minute
+	forgetAfter  = time.Hour
+)
+
+type Scheduler struct {
+	Store  *state.Store
+	Spread bool
+
+	// LastSeen returns when a node last checked in, or when we started
+	// listening if it hasn't yet.
+	LastSeen func(node string) (at time.Time, heard bool)
+
+	noRoom map[string]bool
+}
+
+// Plan runs one pass of the control loop and returns the changes to make.
+// Agents pick up their tasks once those are saved.
+func (s *Scheduler) Plan(now time.Time) ([]state.Cmd, error) {
+	nodes, err := s.Store.Nodes()
+	if err != nil {
+		return nil, err
+	}
+	jobs, err := s.Store.Jobs()
+	if err != nil {
+		return nil, err
+	}
+	tasks, err := s.Store.LiveTasks()
+	if err != nil {
+		return nil, err
+	}
+	var cmds []state.Cmd
+
+	alive, leased, draining := map[string]bool{}, map[string]bool{}, map[string]bool{}
+	var usable []state.Node
+	for _, n := range nodes {
+		at, heard := s.LastSeen(n.Name)
+		silent := now.Sub(at)
+		if silent > forgetAfter {
+			cmds = append(cmds, state.Cmd{Op: state.ForgetNode, ID: n.Name, At: now})
+			continue
+		}
+		alive[n.Name] = silent <= state.NodeTimeout
+		leased[n.Name] = silent <= state.LeaseTTL+state.LeaseMargin
+		draining[n.Name] = n.Draining
+		if heard && alive[n.Name] && !n.Draining {
+			usable = append(usable, n)
+		}
+	}
+
+	for i, t := range tasks {
+		if t.State == state.Pending && now.Sub(t.Created) > startTimeout {
+			tasks[i].State = state.Stopping
+			cmds = append(cmds, state.Cmd{Op: state.StopTask, ID: t.ID, At: now})
+		}
+	}
+
+	names := make([]string, 0, len(jobs))
+	for name := range jobs {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+
+	for _, name := range names {
+		job := jobs[name]
+		up := alive
+		if job.Singleton {
+			up = leased
+		}
+		plan := Reconcile(job, tasks, up, draining)
+		for _, t := range plan.Stop {
+			cmds = append(cmds, state.Cmd{Op: state.StopTask, ID: t.ID, At: now})
+		}
+		if plan.Start == 0 {
+			continue
+		}
+		wait, err := s.backingOff(job, now)
+		if err != nil {
+			return nil, err
+		}
+		if wait {
+			continue
+		}
+		for i := 0; i < plan.Start; i++ {
+			node := Place(job, usable, tasks, jobs, s.Spread)
+			s.logNoRoom(name, node == "")
+			if node == "" {
+				break
+			}
+			t := state.Task{ID: newID(name), Job: name, Node: node, State: state.Pending, Version: job.Version}
+			cmds = append(cmds, state.Cmd{Op: state.AddTask, Task: &t, At: now})
+			tasks = append(tasks, t)
+		}
+	}
+	return cmds, nil
+}
+
+// backingOff slows down restarts for a job that keeps crashing. One crash
+// per replica is free, then the wait doubles each time.
+func (s *Scheduler) backingOff(job state.Job, now time.Time) (bool, error) {
+	n, last, err := s.Store.Crashes(job.Name, now.Add(-crashWindow))
+	if err != nil {
+		return false, err
+	}
+	extra := n - job.Replicas
+	if extra <= 0 {
+		return false, nil
+	}
+	wait := maxBackoff
+	if extra < 7 {
+		wait = time.Second << (extra - 1)
+	}
+	return now.Sub(last) < min(wait, maxBackoff), nil
+}
+
+func (s *Scheduler) logNoRoom(job string, full bool) {
+	if s.noRoom == nil {
+		s.noRoom = map[string]bool{}
+	}
+	if full && !s.noRoom[job] {
+		log.Printf("no node has room for %s", job)
+	}
+	s.noRoom[job] = full
+}
+
+func newID(job string) string {
+	b := make([]byte, 4)
+	rand.Read(b)
+	return job + "-" + hex.EncodeToString(b)
+}

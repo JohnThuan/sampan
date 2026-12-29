@@ -1,0 +1,108 @@
+package raft
+
+import "sort"
+
+// Propose adds an entry to the leader's log and returns its index. It isn't
+// safe until Commit reaches that index with the same term.
+func (n *Node) Propose(data []byte) (index int, ok bool) {
+	if n.Role != Leader {
+		return 0, false
+	}
+	n.log = append(n.log, Entry{Term: n.Term, Data: data})
+	n.saveLog(n.last())
+	n.broadcast()
+	n.advanceCommit()
+	return n.last(), true
+}
+
+func (n *Node) broadcast() {
+	n.elapsed = 0
+	for _, p := range n.peers {
+		n.sendAppend(p)
+	}
+}
+
+func (n *Node) sendAppend(peer int) {
+	prev := n.next[peer] - 1
+	end := min(n.last(), prev+maxEntries)
+	n.send(Message{
+		Type: Append, To: peer, Index: prev, LogTerm: n.log[prev].Term,
+		Entries: append([]Entry(nil), n.log[prev+1:end+1]...), Commit: n.Commit,
+	})
+}
+
+// onAppend copies the leader's entries, but only if our log matches the
+// leader's right up to where they start.
+func (n *Node) onAppend(m Message) {
+	n.becomeFollower(m.Term)
+	n.resetTimer()
+
+	if m.Index > n.last() {
+		n.send(Message{Type: AppendReply, To: m.From, Index: n.last()})
+		return
+	}
+	if term := n.log[m.Index].Term; term != m.LogTerm {
+		// Skip back over the whole bad term instead of one entry at a time.
+		i := m.Index
+		for i > n.Commit && n.log[i].Term == term {
+			i--
+		}
+		n.send(Message{Type: AppendReply, To: m.From, Index: i})
+		return
+	}
+
+	for i, e := range m.Entries {
+		at := m.Index + 1 + i
+		if at <= n.last() && n.log[at].Term == e.Term {
+			continue // already have it; an old message must not cut off newer ones
+		}
+		if at <= n.Commit {
+			panic("raft: leader tried to replace a committed entry")
+		}
+		n.log = append(n.log[:at:at], m.Entries[i:]...)
+		n.saveLog(at)
+		break
+	}
+
+	match := m.Index + len(m.Entries)
+	n.Commit = max(n.Commit, min(m.Commit, match))
+	n.send(Message{Type: AppendReply, To: m.From, Index: match, OK: true})
+}
+
+func (n *Node) onAppendReply(m Message) {
+	if n.Role != Leader {
+		return
+	}
+	n.heard[m.From] = true
+
+	if !m.OK {
+		n.next[m.From] = max(n.match[m.From]+1, min(n.next[m.From], m.Index+1))
+		n.sendAppend(m.From)
+		return
+	}
+	if m.Index <= n.match[m.From] {
+		return
+	}
+	n.match[m.From] = m.Index
+	n.next[m.From] = m.Index + 1
+	n.advanceCommit()
+	if n.next[m.From] <= n.last() {
+		n.sendAppend(m.From)
+	}
+}
+
+// advanceCommit finds the newest entry that a majority has.
+func (n *Node) advanceCommit() {
+	have := []int{n.last()}
+	for _, p := range n.peers {
+		have = append(have, n.match[p])
+	}
+	sort.Sort(sort.Reverse(sort.IntSlice(have)))
+	index := have[n.majority()-1]
+
+	// An older term's entry can still be replaced even when a majority has
+	// it (figure 8 in the paper), so only count entries from our own term.
+	if index > n.Commit && n.log[index].Term == n.Term {
+		n.Commit = index
+	}
+}

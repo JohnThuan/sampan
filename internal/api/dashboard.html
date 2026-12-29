@@ -1,0 +1,62 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sampan</title>
+<style>
+  :root { color-scheme: light dark; }
+  body { font: 15px/1.5 system-ui, sans-serif; max-width: 60rem; margin: 2rem auto; padding: 0 1rem; }
+  h1 { font-size: 1.4rem; }
+  h2 { font-size: 1.05rem; margin-top: 2rem; }
+  .scroll { overflow-x: auto; }
+  table { border-collapse: collapse; width: 100%; }
+  th, td { text-align: left; padding: .4rem .8rem .4rem 0; border-bottom: 1px solid #8884; white-space: nowrap; }
+  .good { color: light-dark(#17703a, #5fd08a); }
+  .bad { color: light-dark(#b3261e, #ff8a80); }
+  .wait { color: light-dark(#8a5300, #f0b95a); }
+</style>
+</head>
+<body>
+<h1>Sampan</h1>
+<p id="note" role="status"></p>
+<h2>Nodes</h2>
+<div class="scroll"><table><thead><tr><th>Name</th><th>State</th><th>CPU</th><th>Memory</th><th>GPU</th></tr></thead><tbody id="nodes"></tbody></table></div>
+<h2>Tasks</h2>
+<div class="scroll"><table><thead><tr><th>Task</th><th>Job</th><th>Node</th><th>State</th><th>Address</th></tr></thead><tbody id="tasks"></tbody></table></div>
+<script>
+const colors = { alive: "good", running: "good", dead: "bad", lost: "bad" };
+
+function fill(id, rows, stateColumn) {
+  document.getElementById(id).replaceChildren(...rows.map(cells => {
+    const tr = document.createElement("tr");
+    cells.forEach((text, i) => {
+      const td = tr.insertCell();
+      td.textContent = text;
+      if (i === stateColumn) td.className = colors[text] || "wait";
+    });
+    return tr;
+  }));
+}
+
+async function refresh() {
+  const note = document.getElementById("note");
+  try {
+    const s = await (await fetch("/status")).json();
+    fill("nodes", s.nodes.map(n => [
+      n.name, !n.alive ? "dead" : n.draining ? "draining" : "alive",
+      `${n.cpu_used / 1000} / ${n.cpu / 1000} cores`, `${n.mem_used} / ${n.mem} MB`, `${n.gpu_used} / ${n.gpu}`,
+    ]), 1);
+    fill("tasks", s.tasks.map(t => [t.id, t.job, t.node, t.state, t.addr]), 3);
+    const up = s.nodes.filter(n => n.alive).length;
+    const running = s.tasks.filter(t => t.state === "running").length;
+    note.textContent = `${up} of ${s.nodes.length} nodes up, ${running} tasks running`;
+  } catch {
+    note.textContent = "Can't reach the control plane. Tables show the last known state.";
+  }
+  setTimeout(refresh, 1000);
+}
+refresh();
+</script>
+</body>
+</html>

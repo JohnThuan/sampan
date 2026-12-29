@@ -1,0 +1,120 @@
+package cluster
+
+import (
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/JohnThuan/sampan/internal/state"
+)
+
+// member is one control plane that can be cut off from the others.
+type member struct {
+	*Cluster
+	cut atomic.Bool
+}
+
+func startThree(t *testing.T) []*member {
+	members := make([]*member, 3)
+	urls := map[int]string{}
+	for i := range members {
+		m := &member{}
+		members[i] = m
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if m.Cluster != nil && !m.cut.Load() {
+				m.Receive(w, r)
+			}
+		}))
+		t.Cleanup(srv.Close)
+		urls[i+1] = srv.URL
+	}
+	for i, m := range members {
+		peers := map[int]string{}
+		for id, url := range urls {
+			if id != i+1 {
+				peers[id] = url
+			}
+		}
+		store, err := state.Open(filepath.Join(t.TempDir(), "test.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if m.Cluster, err = Start(i+1, peers, "", store); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { m.Stop(); store.Close() })
+	}
+	return members
+}
+
+func waitFor(t *testing.T, what string, ok func() bool) {
+	t.Helper()
+	for end := time.Now().Add(15 * time.Second); time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
+		if ok() {
+			return
+		}
+	}
+	t.Fatalf("gave up waiting for %s", what)
+}
+
+func leaderOf(members []*member) *member {
+	for _, m := range members {
+		if m.Leading() && !m.cut.Load() {
+			return m
+		}
+	}
+	return nil
+}
+
+func save(m *member, name string) error {
+	return m.Update(func() ([]state.Cmd, error) {
+		return []state.Cmd{{Op: state.SaveJob, Job: &state.Job{Name: name, Image: "x"}}}, nil
+	})
+}
+
+func names(m *member) string {
+	jobs, _ := m.Store.Jobs()
+	out := ""
+	for _, n := range []string{"a", "b", "c"} {
+		if _, ok := jobs[n]; ok {
+			out += n
+		}
+	}
+	return out
+}
+
+func TestSurvivesLosingTheLeader(t *testing.T) {
+	members := startThree(t)
+	waitFor(t, "a leader", func() bool { return leaderOf(members) != nil })
+	old := leaderOf(members)
+	if err := save(old, "a"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Its messages still go out, but no replies come back.
+	old.cut.Store(true)
+	if err := save(old, "b"); err == nil {
+		t.Log("the old leader got one more change in before it noticed")
+	}
+	waitFor(t, "the old leader to stop", func() bool { return !old.Leading() })
+	if err := save(old, "x"); !errors.Is(err, ErrNotLeader) {
+		t.Fatalf("a leader that was cut off took a change: %v", err)
+	}
+
+	waitFor(t, "a new leader", func() bool { return leaderOf(members) != nil })
+	if err := save(leaderOf(members), "c"); err != nil {
+		t.Fatal(err)
+	}
+
+	old.cut.Store(false)
+	waitFor(t, "all three to agree", func() bool {
+		a, b, c := names(members[0]), names(members[1]), names(members[2])
+		return a == b && b == c && a[0] == 'a' && a[len(a)-1] == 'c'
+	})
+	t.Log(fmt.Sprint("everyone ended up with ", names(old)))
+}
