@@ -20,6 +20,7 @@ MACHINE=${MACHINE:-e2-small}
 LB_ARGS=${LB_ARGS:--tcp :80=hello}
 NODES=(sampan-1 sampan-2 sampan-3)
 TOKEN_FILE=deploy/token
+KEY_FILE=deploy/key # encrypts secrets, so losing it means losing them
 
 on() { gcloud compute ssh "$1" --zone "$ZONE" --command "$2"; }
 ip_of() { gcloud compute instances describe "$1" --zone "$ZONE" --format "get(networkInterfaces[0].networkIP)"; }
@@ -56,12 +57,13 @@ up() {
 
 deploy() {
   [ -f "$TOKEN_FILE" ] || (umask 077; openssl rand -hex 32 >"$TOKEN_FILE")
+  [ -f "$KEY_FILE" ] || (umask 077; openssl rand -hex 32 >"$KEY_FILE")
   local out servers="" ips=() i j peers node
   out=$(mktemp -d)
   trap 'rm -rf "$out"' RETURN
   CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o "$out/" ./cmd/...
   cp chaos/partition.sh chaos/netem.sh chaos/poweroff.sh "$out/"
-  (umask 077; echo "SAMPAN_TOKEN=$(cat "$TOKEN_FILE")" >"$out/sampan.env")
+  (umask 077; printf "SAMPAN_TOKEN=%s\nSAMPAN_KEY=%s\n" "$(cat "$TOKEN_FILE")" "$(cat "$KEY_FILE")" >"$out/sampan.env")
   for node in "${NODES[@]}"; do ips+=("$(ip_of "$node")"); done
   for i in "${!NODES[@]}"; do servers+="${servers:+,}http://${ips[$i]}:7070"; done
 

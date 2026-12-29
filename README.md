@@ -63,6 +63,18 @@ The dashboard is at http://localhost:7070. No Docker? Add `-fake` to the agents 
 
 The control plane won't listen outside localhost unless `SAMPAN_TOKEN` is set. The token isn't encrypted on the way, so keep port 7070 on a private network.
 
+## Secrets and private images
+
+Give every control plane the same `SAMPAN_KEY` (make one with `openssl rand -hex 32`). Keep a copy somewhere safe, because without it the secrets are gone.
+
+```
+bin/sampan secret set db-password < password.txt
+bin/sampan run queueoke --image me/queueoke --secret DB_PASSWORD=db-password ...
+bin/sampan login ghcr.io myname < token.txt
+```
+
+After changing a secret, restart the job to pick it up: run it with `--replicas 0`, then again as before.
+
 ## Changing the control planes
 
 You can add, remove or replace them while everything runs. Start the new one with `-join` and an empty database, then add it:
@@ -79,5 +91,6 @@ Only one changes at a time. Don't reuse the id of one you removed unless you del
 
 - The load balancer is a single point of failure.
 - With two of three control planes down, running tasks keep serving, but nothing new gets scheduled and singletons stop after 10 seconds. That one can't be fixed: without a majority, there's no telling whether the others are dead or just cut off. Run five to survive losing two.
-- No private image registries, volumes or secrets. Environment variables sit in SQLite as plain text.
+- No volumes.
+- Secrets are encrypted in the database, but travel to the node over plain HTTP, and anyone who can run `docker inspect` there can read them. Plain `--env` values aren't encrypted at all.
 - On a full cluster, a rolling update stops an old copy before starting its replacement, one at a time. A job with one copy is down while that happens.

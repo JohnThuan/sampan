@@ -40,6 +40,7 @@ type Job struct {
 	Singleton bool     `json:"singleton"`
 	Health    string   `json:"health"` // HTTP path; empty means a TCP check
 	Env       []string `json:"env"`
+	Secrets   []string `json:"secrets,omitempty"` // VARIABLE=secret-name
 	Version   int      `json:"-"`
 }
 
@@ -85,6 +86,10 @@ CREATE TABLE IF NOT EXISTS tasks (
 	addr    TEXT NOT NULL DEFAULT '',
 	created INTEGER NOT NULL,
 	ended   INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS secrets (
+	name  TEXT PRIMARY KEY,
+	value TEXT NOT NULL -- encrypted
 );
 CREATE TABLE IF NOT EXISTS raft_log (
 	idx  INTEGER PRIMARY KEY,
@@ -148,6 +153,29 @@ func (s *Store) Jobs() (map[string]Job, error) {
 		jobs[j.Name] = j
 	}
 	return jobs, rows.Err()
+}
+
+// Secrets returns the encrypted values by name.
+func (s *Store) Secrets() (map[string]string, error) {
+	return s.pairs(`SELECT name, value FROM secrets`)
+}
+
+func (s *Store) pairs(query string) (map[string]string, error) {
+	rows, err := s.db.Query(query)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := map[string]string{}
+	for rows.Next() {
+		var k, v string
+		if err := rows.Scan(&k, &v); err != nil {
+			return nil, err
+		}
+		out[k] = v
+	}
+	return out, rows.Err()
 }
 
 func (s *Store) Nodes() ([]Node, error) {

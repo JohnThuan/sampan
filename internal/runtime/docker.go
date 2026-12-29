@@ -3,6 +3,7 @@ package runtime
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -84,7 +85,7 @@ func (d *Docker) Start(spec Spec) error {
 		return err
 	}
 	if code == 404 {
-		if err := d.pull(spec.Image); err != nil {
+		if err := d.pull(spec.Image, spec.Registry); err != nil {
 			return err
 		}
 		if code, body, err = d.create(spec); err != nil {
@@ -155,12 +156,26 @@ func (d *Docker) create(spec Spec) (int, []byte, error) {
 	return d.call("POST", "/containers/create?name="+url.QueryEscape(spec.ID), config)
 }
 
-func (d *Docker) pull(image string) error {
+func (d *Docker) pull(image string, login *Login) error {
 	// Without a tag, the API pulls every tag of the image.
 	if !strings.Contains(image[strings.LastIndex(image, "/")+1:], ":") && !strings.Contains(image, "@") {
 		image += ":latest"
 	}
-	code, body, err := d.call("POST", "/images/create?fromImage="+url.QueryEscape(image), nil)
+	auth := ""
+	if login != nil {
+		registry := RegistryOf(image)
+		if registry == "docker.io" {
+			registry = "https://index.docker.io/v1/"
+		}
+		raw, err := json.Marshal(map[string]string{
+			"username": login.Username, "password": login.Password, "serveraddress": registry,
+		})
+		if err != nil {
+			return err
+		}
+		auth = base64.URLEncoding.EncodeToString(raw)
+	}
+	code, body, err := d.callAuth("POST", "/images/create?fromImage="+url.QueryEscape(image), nil, auth)
 	if err != nil {
 		return err
 	}
@@ -171,6 +186,10 @@ func (d *Docker) pull(image string) error {
 }
 
 func (d *Docker) call(method, path string, in any) (int, []byte, error) {
+	return d.callAuth(method, path, in, "")
+}
+
+func (d *Docker) callAuth(method, path string, in any, auth string) (int, []byte, error) {
 	var body bytes.Buffer
 	if in != nil {
 		if err := json.NewEncoder(&body).Encode(in); err != nil {
@@ -182,6 +201,9 @@ func (d *Docker) call(method, path string, in any) (int, []byte, error) {
 		return 0, nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
+	if auth != "" {
+		req.Header.Set("X-Registry-Auth", auth)
+	}
 	resp, err := d.http.Do(req)
 	if err != nil {
 		return 0, nil, err

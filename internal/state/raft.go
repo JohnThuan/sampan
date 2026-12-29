@@ -101,7 +101,7 @@ func compact(tx *sql.Tx, index, term int, members map[int]string) error {
 
 // These tables are the cluster's state. sqlite_sequence is in there so that
 // a restored copy hands out the same epochs as everyone else.
-var snapshotTables = []string{"jobs", "nodes", "tasks", "sqlite_sequence"}
+var snapshotTables = []string{"jobs", "nodes", "tasks", "secrets", "sqlite_sequence"}
 
 type table struct {
 	Columns []string `json:"columns"`

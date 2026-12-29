@@ -15,6 +15,7 @@ import (
 	"github.com/JohnThuan/sampan/internal/api"
 	"github.com/JohnThuan/sampan/internal/cluster"
 	"github.com/JohnThuan/sampan/internal/scheduler"
+	"github.com/JohnThuan/sampan/internal/secret"
 	"github.com/JohnThuan/sampan/internal/state"
 )
 
@@ -52,6 +53,13 @@ func main() {
 		log.Fatal("set SAMPAN_TOKEN to listen on anything but localhost")
 	}
 
+	var box *secret.Box
+	if key := os.Getenv("SAMPAN_KEY"); key != "" {
+		if box, err = secret.NewBox(key); err != nil {
+			log.Fatalf("SAMPAN_KEY: %v", err)
+		}
+	}
+
 	store, err := state.Open(*db)
 	if err != nil {
 		log.Fatal(err)
@@ -72,7 +80,7 @@ func main() {
 	}()
 
 	log.Printf("control plane %d on %s", *id, *addr)
-	server := &api.Server{Cluster: c, Token: token}
+	server := &api.Server{Cluster: c, Token: token, Box: box}
 	log.Fatal(http.ListenAndServe(*addr, server.Handler()))
 }
 

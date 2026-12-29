@@ -23,6 +23,8 @@ const (
 	StopTask    Op = "stop task"
 	MarkStopped Op = "mark stopped"
 	PruneTasks  Op = "prune tasks"
+	SaveSecret  Op = "save secret"
+	DropSecret  Op = "drop secret"
 )
 
 // Cmd is one change to the cluster. Every control plane applies the same
@@ -34,8 +36,10 @@ type Cmd struct {
 	Job  *Job      `json:"job,omitempty"`
 	Node *Node     `json:"node,omitempty"`
 	Task *Task     `json:"task,omitempty"`
-	ID   string    `json:"id,omitempty"` // of the task or node
+	ID   string    `json:"id,omitempty"` // of the task, node or secret
 	Addr string    `json:"addr,omitempty"`
+	// Value is a secret, already encrypted.
+	Value string `json:"value,omitempty"`
 }
 
 // Apply runs the commands from one log entry. They're saved together with
@@ -95,6 +99,12 @@ func apply(tx *sql.Tx, c Cmd) error {
 		_, err = tx.Exec(`UPDATE tasks SET state = ?, ended = ? WHERE id = ? AND state = ?`, Stopped, at, c.ID, Stopping)
 	case PruneTasks:
 		_, err = tx.Exec(`DELETE FROM tasks WHERE state IN (?, ?) AND ended < ?`, Stopped, Failed, at)
+	case SaveSecret:
+		_, err = tx.Exec(`
+			INSERT INTO secrets (name, value) VALUES (?, ?)
+			ON CONFLICT (name) DO UPDATE SET value = excluded.value`, c.ID, c.Value)
+	case DropSecret:
+		_, err = tx.Exec(`DELETE FROM secrets WHERE name = ?`, c.ID)
 	default:
 		err = errors.New("unknown command")
 	}

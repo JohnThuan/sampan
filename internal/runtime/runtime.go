@@ -1,6 +1,9 @@
 package runtime
 
-import "sync"
+import (
+	"strings"
+	"sync"
+)
 
 // Spec is everything a node needs to run one task.
 type Spec struct {
@@ -13,6 +16,16 @@ type Spec struct {
 	Health    string   `json:"health"`
 	Singleton bool     `json:"singleton"`
 	Env       []string `json:"env"`
+	Registry  *Login   `json:"registry,omitempty"`
+
+	// Problem says why the task can't be started right now.
+	Problem string `json:"problem,omitempty"`
+}
+
+// Login is for pulling from a private registry.
+type Login struct {
+	Username string `json:"username"`
+	Password string `json:"password"`
 }
 
 type Container struct {
@@ -28,6 +41,15 @@ type Runtime interface {
 	Start(spec Spec) error
 	Stop(id string) error // give it time to exit
 	Kill(id string) error // right now
+}
+
+// RegistryOf returns the registry an image comes from.
+func RegistryOf(image string) string {
+	host, _, found := strings.Cut(image, "/")
+	if found && (strings.ContainsAny(host, ".:") || host == "localhost") {
+		return host
+	}
+	return "docker.io"
 }
 
 // Fake keeps containers in memory, for trying things without Docker.

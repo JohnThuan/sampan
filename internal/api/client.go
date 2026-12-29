@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/JohnThuan/sampan/internal/runtime"
 	"github.com/JohnThuan/sampan/internal/state"
 )
 
@@ -46,6 +47,29 @@ func (c *Client) AddControl(id int, url string) error {
 
 func (c *Client) RemoveControl(id int) error {
 	return c.do("DELETE", fmt.Sprintf("/control/%d", id), nil, nil)
+}
+
+func (c *Client) SetSecret(name, value string) error {
+	return c.do("PUT", "/secrets/"+name, value, nil)
+}
+
+func (c *Client) DropSecret(name string) error {
+	return c.do("DELETE", "/secrets/"+name, nil, nil)
+}
+
+func (c *Client) Secrets() ([]string, error) {
+	var names []string
+	err := c.do("GET", "/secrets", nil, &names)
+	return names, err
+}
+
+// Login saves the login for a private registry.
+func (c *Client) Login(registry string, login runtime.Login) error {
+	raw, err := json.Marshal(login)
+	if err != nil {
+		return err
+	}
+	return c.SetSecret(registryPrefix+registry, string(raw))
 }
 
 func (c *Client) Services() (map[string]Service, error) {

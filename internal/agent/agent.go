@@ -74,7 +74,9 @@ func (a *Agent) Beat() error {
 	wanted := map[string]bool{}
 	for _, t := range resp.Tasks {
 		wanted[t.ID] = true
-		if !running[t.ID] {
+		if t.Problem != "" && !running[t.ID] {
+			log.Printf("can't start %s: %s", t.ID, t.Problem)
+		} else if !running[t.ID] {
 			a.do(t.ID, "start", func() error { return a.Runtime.Start(t) })
 		}
 	}

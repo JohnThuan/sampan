@@ -3,12 +3,14 @@ package main
 import (
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"strconv"
 	"strings"
 	"text/tabwriter"
 
 	"github.com/JohnThuan/sampan/internal/api"
+	"github.com/JohnThuan/sampan/internal/runtime"
 	"github.com/JohnThuan/sampan/internal/state"
 )
 
@@ -17,6 +19,10 @@ const usage = `usage:
   sampan status                              show nodes and tasks
   sampan drain <node>                        move everything off a node
   sampan undrain <node>                      let it take work again
+  sampan secret set <name>                   save a secret, read from standard input
+  sampan secret list
+  sampan secret drop <name>
+  sampan login <registry> <user>             save a registry login, password from standard input
   sampan control add <id> <url>              add a control plane started with -join
   sampan control remove <id>                 remove one, then stop it
 
@@ -29,6 +35,7 @@ run flags:
   --gpu N          GPUs each copy needs
   --singleton      never run two copies at once
   --env K=V        environment variable, can be repeated
+  --secret K=NAME  environment variable from a secret, can be repeated
 
 A run replaces the whole job, so pass every flag each time.
 SAMPAN_SERVER is the control plane URL, or several separated by commas
@@ -69,6 +76,18 @@ func main() {
 		err = client.AddControl(number(os.Args[3]), os.Args[4])
 	case cmd == "control" && arg == "remove" && len(os.Args) == 4:
 		err = client.RemoveControl(number(os.Args[3]))
+	case cmd == "secret" && arg == "set" && len(os.Args) == 4:
+		err = client.SetSecret(os.Args[3], readSecret())
+	case cmd == "secret" && arg == "drop" && len(os.Args) == 4:
+		err = client.DropSecret(os.Args[3])
+	case cmd == "secret" && arg == "list":
+		var names []string
+		names, err = client.Secrets()
+		for _, n := range names {
+			fmt.Println(n)
+		}
+	case cmd == "login" && len(os.Args) == 4:
+		err = client.Login(arg, runtime.Login{Username: os.Args[3], Password: readSecret()})
 	default:
 		fmt.Println(usage)
 		os.Exit(2)
@@ -77,6 +96,17 @@ func main() {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
+}
+
+// readSecret reads from standard input, so secrets don't end up in the shell
+// history or the process list.
+func readSecret() string {
+	raw, err := io.ReadAll(os.Stdin)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	return strings.TrimRight(string(raw), "\r\n")
 }
 
 func number(s string) int {
@@ -91,7 +121,7 @@ func number(s string) int {
 func run(client *api.Client, name string, args []string) error {
 	job := state.Job{Name: name}
 	var cpu float64
-	var env list
+	var env, secrets list
 	flags := flag.NewFlagSet("run", flag.ExitOnError)
 	flags.StringVar(&job.Image, "image", "", "")
 	flags.IntVar(&job.Replicas, "replicas", 1, "")
@@ -102,9 +132,10 @@ func run(client *api.Client, name string, args []string) error {
 	flags.IntVar(&job.GPU, "gpu", 0, "")
 	flags.BoolVar(&job.Singleton, "singleton", false, "")
 	flags.Var(&env, "env", "")
+	flags.Var(&secrets, "secret", "")
 	flags.Usage = func() { fmt.Println(usage) }
 	flags.Parse(args)
-	job.CPU, job.Env = int(cpu*1000), env
+	job.CPU, job.Env, job.Secrets = int(cpu*1000), env, secrets
 	return client.SubmitJob(job)
 }
 

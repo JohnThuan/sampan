@@ -20,6 +20,7 @@ import (
 	"github.com/JohnThuan/sampan/internal/health"
 	"github.com/JohnThuan/sampan/internal/metrics"
 	"github.com/JohnThuan/sampan/internal/runtime"
+	"github.com/JohnThuan/sampan/internal/secret"
 	"github.com/JohnThuan/sampan/internal/state"
 )
 
@@ -31,7 +32,8 @@ var validName = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,40}$`)
 
 type Server struct {
 	Cluster *cluster.Cluster
-	Token   string // required on every request that changes something
+	Token   string      // required on every request that changes something
+	Box     *secret.Box // nil if there's no key, and then no secrets either
 
 	mu   sync.Mutex
 	last map[string]HeartbeatRequest // latest heartbeat per node
@@ -46,6 +48,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /raft", s.auth(s.Cluster.Receive))
 	mux.HandleFunc("POST /control", s.auth(s.addControl))
 	mux.HandleFunc("DELETE /control/{id}", s.auth(s.removeControl))
+	mux.HandleFunc("GET /secrets", s.auth(s.listSecrets))
+	mux.HandleFunc("PUT /secrets/{name...}", s.auth(s.setSecret))
+	mux.HandleFunc("DELETE /secrets/{name...}", s.auth(s.dropSecret))
 	mux.HandleFunc("GET /services", s.services)
 	mux.HandleFunc("GET /status", s.status)
 	mux.HandleFunc("GET /metrics", metrics.Handler)
@@ -77,6 +82,20 @@ func (s *Server) submitJob(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
+	if !s.leading(w) {
+		return
+	}
+	known, err := s.Cluster.Store.Secrets()
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	for _, pair := range job.Secrets {
+		if _, name, _ := strings.Cut(pair, "="); known[name] == "" {
+			http.Error(w, fmt.Sprintf("no secret named %q", name), http.StatusBadRequest)
+			return
+		}
+	}
 	s.save(w, state.Cmd{Op: state.SaveJob, Job: &job, At: time.Now()})
 }
 
@@ -103,6 +122,11 @@ func check(j state.Job) error {
 		return fmt.Errorf("a health path needs a port and must start with /")
 	case j.Singleton && j.Replicas > 1:
 		return fmt.Errorf("a singleton can only have one replica")
+	}
+	for _, pair := range j.Secrets {
+		if variable, _, ok := strings.Cut(pair, "="); !ok || variable == "" {
+			return fmt.Errorf("bad secret %q: use VARIABLE=secret-name", pair)
+		}
 	}
 	return nil
 }
@@ -184,6 +208,10 @@ func (s *Server) beat(req HeartbeatRequest, now time.Time) (HeartbeatResponse, [
 		present[id] = true
 	}
 
+	secrets, err := s.Cluster.Store.Secrets()
+	if err != nil {
+		return resp, nil, err
+	}
 	for _, t := range tasks {
 		if t.Node != req.Node {
 			continue
@@ -210,10 +238,15 @@ func (s *Server) beat(req HeartbeatRequest, now time.Time) (HeartbeatResponse, [
 		// The epoch goes up with every task. A singleton can send it along
 		// with its writes so storage can reject an older copy.
 		env := append([]string{fmt.Sprintf("SAMPAN_EPOCH=%d", t.Seq)}, j.Env...)
-		resp.Tasks = append(resp.Tasks, runtime.Spec{
+		spec := runtime.Spec{
 			ID: t.ID, Image: j.Image, Port: j.Port, CPU: j.CPU, MemMB: j.MemMB,
 			GPU: j.GPU, Health: j.Health, Singleton: j.Singleton, Env: env,
-		})
+		}
+		if t.State == state.Pending {
+			// Only when it's about to start, so secrets travel once.
+			s.unlock(&spec, j, secrets)
+		}
+		resp.Tasks = append(resp.Tasks, spec)
 	}
 	return resp, cmds, nil
 }
