@@ -49,6 +49,13 @@ func (c *Client) RemoveControl(id int) error {
 	return c.do("DELETE", fmt.Sprintf("/control/%d", id), nil, nil)
 }
 
+// HoldAddress asks for the lease on a shared address, or gives it up.
+func (c *Client) HoldAddress(name, holder string, release bool) (bool, error) {
+	var mine bool
+	err := c.do("POST", "/addresses/"+name, holdRequest{holder, release}, &mine)
+	return mine, err
+}
+
 func (c *Client) FreeVolume(name string) error {
 	return c.do("DELETE", "/volumes/"+url.PathEscape(name), nil, nil)
 }

@@ -24,7 +24,10 @@ Date: Dec 27, 2026. Load: `cmd/load`, 200 requests/s, a new connection each time
 | Lost task running again after its agent was killed (no Docker, one run) | 5.1 s |
 | Singleton cut off from the control plane | old copy gone at about 10 s, new one at about 15 s, never two |
 | Same, but the leader is cut off along with it | old copy gone at about 12 s, new one at about 18 s, never two |
-| Raft random failure test | 3,000 runs, 24,617 crashes, 71,847 entries committed, no rule broken |
+| Raft random failure test, long run | 60,000 clusters, 494,699 crashes, 1,535,618 entries committed, no rule broken |
+| Same, with members joining and leaving | 60,000 clusters, 619,757 crashes, 201,622 member changes, no rule broken |
+| Load balancer's machine cut off, 100 requests/s | the other one had the address after about 5 s, 397 of 1,400 requests failed |
+| Load balancer stopped cleanly, 100 requests/s | 0 of 800 requests failed |
 
 ## GCP
 

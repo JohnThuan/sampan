@@ -18,6 +18,11 @@ const (
 	// The scheduler waits LeaseMargin longer before starting a replacement.
 	LeaseTTL    = 10 * time.Second
 	LeaseMargin = 5 * time.Second
+
+	// The same two for the load balancers' shared address. They're shorter,
+	// because all traffic stops until someone else has it.
+	AddressTTL    = 3 * time.Second
+	AddressMargin = 2 * time.Second
 )
 
 type TaskState string
@@ -107,6 +112,10 @@ CREATE TABLE IF NOT EXISTS volumes (
 	name TEXT PRIMARY KEY,
 	node TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS addresses (
+	name   TEXT PRIMARY KEY,
+	holder TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS raft_log (
 	idx  INTEGER PRIMARY KEY,
 	term INTEGER NOT NULL,
@@ -179,6 +188,11 @@ func (s *Store) Secrets() (map[string]string, error) {
 // Volumes returns which node each volume is on.
 func (s *Store) Volumes() (map[string]string, error) {
 	return s.pairs(`SELECT name, node FROM volumes`)
+}
+
+// Addresses returns which load balancer holds each shared address.
+func (s *Store) Addresses() (map[string]string, error) {
+	return s.pairs(`SELECT name, holder FROM addresses`)
 }
 
 func (s *Store) pairs(query string) (map[string]string, error) {

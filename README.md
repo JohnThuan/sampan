@@ -63,6 +63,16 @@ The dashboard is at http://localhost:7070. No Docker? Add `-fake` to the agents 
 
 The control plane won't listen outside localhost unless `SAMPAN_TOKEN` is set. The token isn't encrypted on the way, so keep port 7070 on a private network.
 
+## More than one load balancer
+
+Run a load balancer on two or more machines, as root, with the same floating address:
+
+```
+sudo -E bin/lb -tcp :80=hello -floating 10.0.0.100/24 -dev eth0
+```
+
+One of them holds the address. If it dies, another one takes it over about 5 seconds later. If you stop it cleanly, it hands over right away. This needs `ip` and `arping` installed, and a different hostname on each machine.
+
 ## Volumes
 
 ```
@@ -97,7 +107,7 @@ Only one changes at a time. Don't reuse the id of one you removed unless you del
 
 ## What it doesn't do
 
-- The load balancer is a single point of failure.
+- Sharing an IP between load balancers needs a normal network, like the one at home. Clouds such as GCP ignore it, so there you'd put several load balancers in DNS or use the cloud's own.
 - With two of three control planes down, running tasks keep serving, but nothing new gets scheduled and singletons stop after 10 seconds. That one can't be fixed: without a majority, there's no telling whether the others are dead or just cut off. Run five to survive losing two.
 - Volumes live on one node's disk and aren't copied anywhere. A job with a volume can't move, and if its node dies for good, the data is gone. Back it up.
 - Secrets are encrypted in the database, but travel to the node over plain HTTP, and anyone who can run `docker inspect` there can read them. Plain `--env` values aren't encrypted at all.

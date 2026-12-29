@@ -53,6 +53,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /secrets", s.auth(s.listSecrets))
 	mux.HandleFunc("PUT /secrets/{name...}", s.auth(s.setSecret))
 	mux.HandleFunc("DELETE /secrets/{name...}", s.auth(s.dropSecret))
+	mux.HandleFunc("POST /addresses/{name...}", s.auth(s.holdAddress))
 	mux.HandleFunc("GET /services", s.services)
 	mux.HandleFunc("GET /status", s.status)
 	mux.HandleFunc("GET /metrics", metrics.Handler)

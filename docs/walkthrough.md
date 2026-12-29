@@ -70,6 +70,8 @@ Connections already open to a dead machine are lost. A layer 4 proxy can't repla
 
 **Sticky or spread?** Hashing on client IP keeps a person on one backend. But everyone on one WiFi network can share an IP, and then they all land on the same backend. `-hash-port` spreads them out and gives up the stickiness.
 
+**Two load balancers, one address:** a floating IP belongs to whichever load balancer holds its lease. It works like a singleton's lease, just faster: 3 seconds, plus 2 of margin. Renewals stay in the leader's memory, and only a new holder goes through Raft. The new one also announces itself on the network (a gratuitous ARP), or other machines would keep sending to the old one's network card until their cache ran out.
+
 ## 6. Three control planes
 
 Every change goes through Raft (see [raft.md](raft.md)) before it touches SQLite. `internal/cluster` runs it: `Update` works out the changes, sends them to the others, and returns once two of three have them on disk.

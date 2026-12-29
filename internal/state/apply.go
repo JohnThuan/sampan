@@ -27,6 +27,8 @@ const (
 	DropSecret  Op = "drop secret"
 	BindVolume  Op = "bind volume"
 	FreeVolume  Op = "free volume"
+	HoldAddress Op = "hold address"
+	DropAddress Op = "drop address"
 )
 
 // Cmd is one change to the cluster. Every control plane applies the same
@@ -38,7 +40,7 @@ type Cmd struct {
 	Job  *Job      `json:"job,omitempty"`
 	Node *Node     `json:"node,omitempty"`
 	Task *Task     `json:"task,omitempty"`
-	ID   string    `json:"id,omitempty"` // of the task, node, secret or volume
+	ID   string    `json:"id,omitempty"` // of the task, node, secret, volume or address
 	Addr string    `json:"addr,omitempty"`
 	// Value is a secret, already encrypted.
 	Value string `json:"value,omitempty"`
@@ -112,6 +114,12 @@ func apply(tx *sql.Tx, c Cmd) error {
 		_, err = tx.Exec(`INSERT OR IGNORE INTO volumes (name, node) VALUES (?, ?)`, c.ID, c.Addr)
 	case FreeVolume:
 		_, err = tx.Exec(`DELETE FROM volumes WHERE name = ?`, c.ID)
+	case HoldAddress:
+		_, err = tx.Exec(`
+			INSERT INTO addresses (name, holder) VALUES (?, ?)
+			ON CONFLICT (name) DO UPDATE SET holder = excluded.holder`, c.ID, c.Addr)
+	case DropAddress:
+		_, err = tx.Exec(`DELETE FROM addresses WHERE name = ?`, c.ID)
 	default:
 		err = errors.New("unknown command")
 	}

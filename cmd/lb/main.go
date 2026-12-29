@@ -8,7 +8,10 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"os"
+	"os/signal"
 	"strings"
+	"syscall"
 
 	"github.com/JohnThuan/sampan/internal/api"
 	"github.com/JohnThuan/sampan/internal/lb"
@@ -38,12 +41,14 @@ func main() {
 	keyFile := flag.String("key", "", "private key file")
 	hashPort := flag.Bool("hash-port", false, "hash on client IP and port instead of just IP")
 	metricsAddr := flag.String("metrics", "127.0.0.1:7071", "address for /metrics")
+	floating := flag.String("floating", "", "address to share with other load balancers, like 10.0.0.100/24")
+	dev := flag.String("dev", "eth0", "network device for -floating")
 	flag.Parse()
 	if len(ports)+len(hosts) == 0 {
 		log.Fatal("nothing to do: pass -tcp or -host")
 	}
 
-	l := &lb.LB{Client: &api.Client{URLs: *server}, HashPort: *hashPort}
+	l := &lb.LB{Client: &api.Client{URLs: *server, Token: os.Getenv("SAMPAN_TOKEN")}, HashPort: *hashPort}
 	errs := make(chan error)
 
 	for addr, service := range ports {
@@ -69,7 +74,28 @@ func main() {
 		errs <- http.ListenAndServe(*metricsAddr, nil)
 	}()
 	go l.Watch(context.Background())
-	log.Fatal(<-errs)
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
+	defer stop()
+	done := make(chan struct{})
+	if *floating != "" {
+		host, err := os.Hostname()
+		if err != nil {
+			log.Fatal(err)
+		}
+		f := &lb.Floating{Holder: host, Renew: func(holder string, release bool) (bool, error) {
+			return l.Client.HoldAddress(*floating, holder, release)
+		}}
+		f.OnDevice(*floating, *dev)
+		go func() { f.Run(ctx); close(done) }()
+	} else {
+		go func() { <-ctx.Done(); close(done) }()
+	}
+	select {
+	case err := <-errs:
+		log.Fatal(err)
+	case <-done:
+	}
 }
 
 func listen(addr string) net.Listener {
