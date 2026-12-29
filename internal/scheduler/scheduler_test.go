@@ -168,6 +168,29 @@ func TestDrainStartsReplacementFirst(t *testing.T) {
 	}
 }
 
+func TestUpdateOnFullClusterGoesOneAtATime(t *testing.T) {
+	job := state.Job{Name: "twistd", Image: "v1", Replicas: 2, CPU: 2000}
+	c := newCluster(t, job)
+	c.run(1, "A", "B")
+	c.settle()
+
+	job.Image = "v2"
+	c.apply(state.Cmd{Op: state.SaveJob, Job: &job})
+	for i := 0; i < 10; i++ {
+		c.run(1, "A", "B")
+		if up := len(c.tasks(state.Running)); up < 1 {
+			t.Fatal("no copies left running")
+		}
+		c.settle()
+	}
+	c.want(2, state.Running)
+	for _, task := range c.tasks(state.Running) {
+		if task.Version != 2 {
+			t.Fatalf("still on the old version: %+v", task)
+		}
+	}
+}
+
 func TestSingletonUpdateNeverOverlaps(t *testing.T) {
 	job := state.Job{Name: "queueoke", Image: "v1", Replicas: 1, Singleton: true}
 	c := newCluster(t, job)

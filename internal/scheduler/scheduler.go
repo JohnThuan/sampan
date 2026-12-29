@@ -97,16 +97,46 @@ func (s *Scheduler) Plan(now time.Time) ([]state.Cmd, error) {
 		}
 		for i := 0; i < plan.Start; i++ {
 			node := Place(job, usable, tasks, jobs, s.Spread)
-			s.logNoRoom(name, node == "")
 			if node == "" {
+				var old state.Task
+				ok := false
+				if i == 0 { // otherwise this tick already started one
+					old, ok = s.makeRoom(job, plan, usable, tasks, jobs)
+				}
+				if ok {
+					cmds = append(cmds, state.Cmd{Op: state.StopTask, ID: old.ID, At: now})
+				}
+				s.logNoRoom(name, i == 0 && !ok && !plan.Busy)
 				break
 			}
+			s.logNoRoom(name, false)
 			t := state.Task{ID: newID(name), Job: name, Node: node, State: state.Pending, Version: job.Version}
 			cmds = append(cmds, state.Cmd{Op: state.AddTask, Task: &t, At: now})
 			tasks = append(tasks, t)
 		}
 	}
 	return cmds, nil
+}
+
+// makeRoom picks an old task to stop when a full cluster has no space for its
+// replacement. It goes one at a time, and only if stopping it really helps:
+// on a draining node it wouldn't, so there the old task keeps serving.
+func (s *Scheduler) makeRoom(job state.Job, plan Plan, nodes []state.Node, tasks []state.Task, jobs map[string]state.Job) (state.Task, bool) {
+	if plan.Busy {
+		return state.Task{}, false
+	}
+	for _, old := range plan.Old {
+		var rest []state.Task
+		for _, t := range tasks {
+			if t.ID != old.ID {
+				rest = append(rest, t)
+			}
+		}
+		if Place(job, nodes, rest, jobs, s.Spread) != "" {
+			return old, true
+		}
+	}
+	return state.Task{}, false
 }
 
 // backingOff slows down restarts for a job that keeps crashing. One crash

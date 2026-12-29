@@ -5,6 +5,11 @@ import "github.com/JohnThuan/sampan/internal/state"
 type Plan struct {
 	Start int
 	Stop  []state.Task
+
+	// Old tasks still waiting to be replaced, and whether the job is
+	// already in the middle of starting or stopping something.
+	Old  []state.Task
+	Busy bool
 }
 
 // Reconcile compares one job against its live tasks. Tasks on nodes that
@@ -54,6 +59,9 @@ func Reconcile(job state.Job, tasks []state.Task, up, draining map[string]bool) 
 	}
 	if ready >= job.Replicas {
 		plan.Stop = append(plan.Stop, old...)
+	} else {
+		plan.Old = old
+		plan.Busy = stopping || ready < len(current)
 	}
 	return plan
 }
