@@ -9,7 +9,7 @@ func (n *Node) startElection() {
 	n.saveVote()
 	n.resetTimer()
 	for _, p := range n.peers {
-		n.send(Message{Type: VoteRequest, To: p, Index: n.last(), LogTerm: n.log[n.last()].Term})
+		n.send(Message{Type: VoteRequest, To: p, Index: n.last(), LogTerm: n.Entry(n.last()).Term})
 	}
 	n.countVotes()
 }
@@ -19,7 +19,7 @@ func (n *Node) startElection() {
 // majority, so a candidate that's missing one can't win.
 func (n *Node) onVoteRequest(m Message) {
 	free := n.VotedFor == 0 || n.VotedFor == m.From
-	ours := n.log[n.last()].Term
+	ours := n.Entry(n.last()).Term
 	upToDate := m.LogTerm > ours || (m.LogTerm == ours && m.Index >= n.last())
 
 	ok := free && upToDate
@@ -51,7 +51,7 @@ func (n *Node) becomeLeader() {
 	n.Role = Leader
 	n.votes = nil
 	n.quorum = 0
-	n.heard, n.next, n.match = map[int]bool{}, map[int]int{}, map[int]int{}
+	n.heard, n.next, n.match, n.wait = map[int]bool{}, map[int]int{}, map[int]int{}, map[int]int{}
 	for _, p := range n.peers {
 		n.next[p] = n.last() + 1
 	}

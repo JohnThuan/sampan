@@ -35,6 +35,15 @@ An entry is **committed** once a majority has it on disk. Only then is it applie
 - **A leader only counts entries from its own term.** An older entry can be on a majority and still get replaced (figure 8 in the paper). That's why a new leader adds an empty entry right away.
 - **Vote and log are saved before replying.** If a node forgot its vote in a restart, it could vote twice.
 
+## Snapshots (`snapshot.go`)
+
+The log can't grow forever, so once it's 2,000 entries long, all but the last 1,000 are dropped. They're already applied, and SQLite holds the result.
+
+A control plane that was away too long needs entries nobody has anymore. The leader sends it the whole state instead, which here is just the rows of four tables.
+
+- **Don't throw away newer entries.** If a late snapshot arrives and our log already goes past it, the rest has to stay. The leader may have counted on us having it.
+- **SQLite's counters are in the snapshot too.** Task epochs come from one. A restored copy that started counting from a different number would give the same task a different epoch than everyone else.
+
 ## How it's tested
 
 A node has no clock, network or goroutines, only `Tick` and `Step`. So a test can run a whole cluster in one loop, and the same seed gives the same run every time. etcd's Raft is built this way too.
@@ -59,6 +68,5 @@ Then delete the body of `election.go` and write it again yourself.
 
 ## What's missing
 
-- **Snapshots:** the log is never shortened.
 - **Changing members:** the three control planes are fixed at startup.
 - **Pre-vote:** a node that was cut off comes back with a high term and forces a new election. It's harmless, but it costs about a second or two.

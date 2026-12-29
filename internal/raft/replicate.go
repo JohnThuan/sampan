@@ -23,11 +23,15 @@ func (n *Node) broadcast() {
 }
 
 func (n *Node) sendAppend(peer int) {
+	if n.next[peer] <= n.base {
+		n.sendSnapshot(peer)
+		return
+	}
 	prev := n.next[peer] - 1
 	end := min(n.last(), prev+maxEntries)
 	n.send(Message{
-		Type: Append, To: peer, Index: prev, LogTerm: n.log[prev].Term,
-		Entries: append([]Entry(nil), n.log[prev+1:end+1]...), Commit: n.Commit,
+		Type: Append, To: peer, Index: prev, LogTerm: n.Entry(prev).Term,
+		Entries: append([]Entry(nil), n.log[prev+1-n.base:end+1-n.base]...), Commit: n.Commit,
 	})
 }
 
@@ -41,10 +45,16 @@ func (n *Node) onAppend(m Message) {
 		n.send(Message{Type: AppendReply, To: m.From, Index: n.last()})
 		return
 	}
-	if term := n.log[m.Index].Term; term != m.LogTerm {
+	if m.Index < n.base {
+		// Everything we dropped was committed, so skip to where our log
+		// starts.
+		n.send(Message{Type: AppendReply, To: m.From, Index: n.Commit, OK: true})
+		return
+	}
+	if term := n.Entry(m.Index).Term; term != m.LogTerm {
 		// Skip back over the whole bad term instead of one entry at a time.
 		i := m.Index
-		for i > n.Commit && n.log[i].Term == term {
+		for i > n.Commit && n.Entry(i).Term == term {
 			i--
 		}
 		n.send(Message{Type: AppendReply, To: m.From, Index: i})
@@ -53,13 +63,14 @@ func (n *Node) onAppend(m Message) {
 
 	for i, e := range m.Entries {
 		at := m.Index + 1 + i
-		if at <= n.last() && n.log[at].Term == e.Term {
+		if at <= n.last() && n.Entry(at).Term == e.Term {
 			continue // already have it; an old message must not cut off newer ones
 		}
 		if at <= n.Commit {
 			panic("raft: leader tried to replace a committed entry")
 		}
-		n.log = append(n.log[:at:at], m.Entries[i:]...)
+		keep := at - n.base
+		n.log = append(n.log[:keep:keep], m.Entries[i:]...)
 		n.saveLog(at)
 		break
 	}
@@ -77,7 +88,9 @@ func (n *Node) onAppendReply(m Message) {
 
 	if !m.OK {
 		n.next[m.From] = max(n.match[m.From]+1, min(n.next[m.From], m.Index+1))
-		n.sendAppend(m.From)
+		if n.next[m.From] > n.base || n.wait[m.From] <= 0 {
+			n.sendAppend(m.From)
+		}
 		return
 	}
 	if m.Index <= n.match[m.From] {
@@ -102,7 +115,7 @@ func (n *Node) advanceCommit() {
 
 	// An older term's entry can still be replaced even when a majority has
 	// it (figure 8 in the paper), so only count entries from our own term.
-	if index > n.Commit && n.log[index].Term == n.Term {
+	if index > n.Commit && n.Entry(index).Term == n.Term {
 		n.Commit = index
 	}
 }

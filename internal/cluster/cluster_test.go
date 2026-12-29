@@ -88,6 +88,35 @@ func names(m *member) string {
 	return out
 }
 
+func TestCatchesUpFromASnapshot(t *testing.T) {
+	old := keepEntries
+	t.Cleanup(func() { keepEntries = old }) // runs after the members have stopped
+	keepEntries = 5
+	members := startThree(t)
+	waitFor(t, "a leader", func() bool { return leaderOf(members) != nil })
+
+	var away *member
+	for _, m := range members {
+		if m != leaderOf(members) {
+			away = m
+		}
+	}
+	away.cut.Store(true)
+	for i := 0; i < 40; i++ {
+		if err := save(leaderOf(members), string(rune('a'+i%3))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if saved, _ := leaderOf(members).Store.LoadRaft(); saved.Base == 0 || len(saved.Log) > 11 {
+		t.Fatalf("log was not cut: base %d, %d entries", saved.Base, len(saved.Log))
+	}
+	away.cut.Store(false)
+	waitFor(t, "the one that was away to catch up", func() bool { return names(away) == "abc" })
+	if saved, _ := away.Store.LoadRaft(); saved.Base == 0 {
+		t.Fatal("caught up without a snapshot")
+	}
+}
+
 func TestSurvivesLosingTheLeader(t *testing.T) {
 	members := startThree(t)
 	waitFor(t, "a leader", func() bool { return leaderOf(members) != nil })

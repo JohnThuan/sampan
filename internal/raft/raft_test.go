@@ -1,13 +1,18 @@
 package raft
 
 import (
+	"encoding/json"
 	"fmt"
 	"math/rand"
 	"testing"
 )
 
-// disk is what survives when a node crashes.
-type disk struct{ saved Saved }
+// disk is what survives when a node crashes. The state is just the list of
+// everything that was applied.
+type disk struct {
+	saved Saved
+	state []string
+}
 
 func (d *disk) SaveVote(term, votedFor int) error {
 	d.saved.Term, d.saved.VotedFor = term, votedFor
@@ -15,8 +20,30 @@ func (d *disk) SaveVote(term, votedFor int) error {
 }
 
 func (d *disk) SaveLog(index int, entries []Entry) error {
-	d.saved.Log = append(d.saved.Log[:index-1:index-1], entries...)
+	keep := index - d.saved.Base - 1
+	d.saved.Log = append(d.saved.Log[:keep:keep], entries...)
 	return nil
+}
+
+func (d *disk) Compact(index, term int) error {
+	d.saved.Log = append([]Entry(nil), d.saved.Log[index-d.saved.Base:]...)
+	d.saved.Base, d.saved.BaseTerm = index, term
+	return nil
+}
+
+func (d *disk) Snapshot() (int, []byte, error) {
+	data, err := json.Marshal(d.state)
+	return d.saved.Applied, data, err
+}
+
+func (d *disk) Restore(index, term int, data []byte, keepRest bool) error {
+	if keepRest {
+		d.Compact(index, term)
+	} else {
+		d.saved.Log, d.saved.Base, d.saved.BaseTerm = nil, index, term
+	}
+	d.saved.Applied, d.state = index, nil
+	return json.Unmarshal(data, &d.state)
 }
 
 // network runs a set of nodes and can lose, delay, repeat and block messages.
@@ -36,6 +63,8 @@ type network struct {
 	leaders   map[int]int    // term -> who led it
 	committed map[int]string // index -> what some node committed there
 	proposed  int
+	compact   bool // drop applied entries now and then
+	restored  int
 }
 
 func newNetwork(t *testing.T, size int, seed int64) *network {
@@ -69,7 +98,12 @@ func (net *network) run(ticks int) {
 		net.now++
 		for _, m := range net.inFlight[net.now] {
 			if !net.down[m.To] && net.group[m.From] == net.group[m.To] {
+				before := net.nodes[m.To].Base()
 				net.nodes[m.To].Step(m)
+				if net.nodes[m.To].Base() > before {
+					net.restored++
+					net.checkState(m.To, 0)
+				}
 				net.after(m.To)
 			}
 		}
@@ -94,14 +128,15 @@ func (net *network) after(id int) {
 		}
 		net.leaders[n.Term] = id
 	}
-	for d := &net.disks[id].saved; d.Applied < n.Commit; {
-		d.Applied++
-		e := n.Entry(d.Applied)
-		got := fmt.Sprintf("%d:%s", e.Term, e.Data)
-		if want, ok := net.committed[d.Applied]; ok && want != got {
-			net.t.Fatalf("seed %d: entry %d was committed as %q, node %d has %q", net.seed, d.Applied, want, id, got)
-		}
-		net.committed[d.Applied] = got
+	d := net.disks[id]
+	for d.saved.Applied < n.Commit {
+		d.saved.Applied++
+		e := n.Entry(d.saved.Applied)
+		d.state = append(d.state, fmt.Sprintf("%d:%s", e.Term, e.Data))
+		net.checkState(id, len(d.state)-1)
+	}
+	if net.compact && d.saved.Applied > n.Base() && net.rand.Intn(20) == 0 {
+		n.Compact(n.Base() + 1 + net.rand.Intn(d.saved.Applied-n.Base()))
 	}
 
 	for _, m := range n.Outbox() {
@@ -119,6 +154,19 @@ func (net *network) after(id int) {
 			at := net.now + delay + c*3
 			net.inFlight[at] = append(net.inFlight[at], m)
 		}
+	}
+}
+
+// checkState compares a node's state from one position on with what was
+// committed there before.
+func (net *network) checkState(id, from int) {
+	net.t.Helper()
+	for i, got := range net.disks[id].state[from:] {
+		index := from + i + 1
+		if want, ok := net.committed[index]; ok && want != got {
+			net.t.Fatalf("seed %d: entry %d was committed as %q, node %d has %q", net.seed, index, want, id, got)
+		}
+		net.committed[index] = got
 	}
 }
 
@@ -206,14 +254,30 @@ func TestMinorityCannotCommit(t *testing.T) {
 	}
 }
 
+func TestSnapshotKeepsOnlyWhatMatches(t *testing.T) {
+	for _, tc := range []struct{ term, last int }{
+		{1, 3}, // same entry 2 as ours, so entry 3 stays
+		{2, 2}, // different history, so everything goes
+	} {
+		d := &disk{saved: Saved{Term: 2, Log: []Entry{{Term: 1}, {Term: 1}, {Term: 1}}}}
+		n := New(1, []int{2, 3}, d.saved, d, 1)
+		n.Step(Message{Type: Snapshot, From: 2, To: 1, Term: 2, Index: 2, LogTerm: tc.term, State: []byte("[]")})
+		if n.last() != tc.last || len(d.saved.Log) != tc.last-2 {
+			t.Errorf("snapshot with term %d left %d entries on disk and last=%d, want last=%d",
+				tc.term, len(d.saved.Log), n.last(), tc.last)
+		}
+	}
+}
+
 // Random crashes, splits and message loss. after checks two rules on every
 // step: one leader per term, and nothing committed ever changes.
 func TestRandomFailures(t *testing.T) {
 	defer func(old int) { maxEntries = old }(maxEntries)
-	entries, elections, crashes := 0, 0, 0
+	entries, elections, crashes, restored := 0, 0, 0, 0
 	for seed := int64(1); seed <= 3000; seed++ {
 		net := newNetwork(t, 3+2*int(seed%2), seed)
 		net.messy = true
+		net.compact = seed%4 != 0
 		// Tiny messages leave followers half caught up, which is where the
 		// subtle bugs hide.
 		maxEntries = []int{1, 1, 100}[seed%3]
@@ -246,12 +310,13 @@ func TestRandomFailures(t *testing.T) {
 		net.propose()
 		net.run(50)
 		for id, n := range net.nodes {
-			if n.Commit != len(net.committed) || n.last() != n.Commit {
+			if n.Commit != len(net.committed) || n.last() != n.Commit || len(net.disks[id].state) != n.Commit {
 				t.Fatalf("seed %d: node %d stopped at %d of %d", seed, id, n.Commit, len(net.committed))
 			}
 		}
 		entries += len(net.committed)
 		elections += len(net.leaders)
+		restored += net.restored
 	}
-	t.Logf("3000 runs: %d entries committed, %d leaders, %d crashes", entries, elections, crashes)
+	t.Logf("3000 runs: %d entries committed, %d leaders, %d crashes, %d snapshots restored", entries, elections, crashes, restored)
 }

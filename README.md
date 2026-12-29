@@ -66,7 +66,7 @@ The control plane won't listen outside localhost unless `SAMPAN_TOKEN` is set. T
 ## What it doesn't do
 
 - The load balancer is a single point of failure.
-- Raft has no snapshots, so its log grows forever. Heartbeats aren't in it, so it grows slowly. The set of control planes is also fixed when they start.
+- The set of control planes is fixed when they start.
 - If two of three control planes are down, running tasks keep serving, but nothing new gets scheduled and singletons stop after 10 seconds.
 - No private image registries, volumes or secrets. Environment variables sit in SQLite as plain text.
 - On a full cluster, a rolling update stops an old copy before starting its replacement, one at a time. A job with one copy is down while that happens.

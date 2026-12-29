@@ -22,6 +22,7 @@ const (
 	MarkFailed  Op = "mark failed"
 	StopTask    Op = "stop task"
 	MarkStopped Op = "mark stopped"
+	PruneTasks  Op = "prune tasks"
 )
 
 // Cmd is one change to the cluster. Every control plane applies the same
@@ -92,6 +93,8 @@ func apply(tx *sql.Tx, c Cmd) error {
 			Stopping, c.ID, Pending, Running)
 	case MarkStopped:
 		_, err = tx.Exec(`UPDATE tasks SET state = ?, ended = ? WHERE id = ? AND state = ?`, Stopped, at, c.ID, Stopping)
+	case PruneTasks:
+		_, err = tx.Exec(`DELETE FROM tasks WHERE state IN (?, ?) AND ended < ?`, Stopped, Failed, at)
 	default:
 		err = errors.New("unknown command")
 	}

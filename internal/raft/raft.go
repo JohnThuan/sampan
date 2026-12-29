@@ -1,6 +1,6 @@
 // Package raft keeps a list of entries identical on several machines, as
 // long as a majority of them is up. It follows the Raft paper, minus
-// snapshots and membership changes.
+// membership changes.
 package raft
 
 import (
@@ -23,6 +23,7 @@ const (
 	VoteReply   MsgType = "vote reply"
 	Append      MsgType = "append" // also the heartbeat, when it has no entries
 	AppendReply MsgType = "append reply"
+	Snapshot    MsgType = "snapshot" // answered with an AppendReply
 )
 
 type Entry struct {
@@ -39,12 +40,14 @@ type Message struct {
 	// VoteRequest: the candidate's last entry.
 	// Append: the entry right before Entries.
 	// AppendReply: how far the logs match, or where to try next.
+	// Snapshot: the last entry it covers.
 	Index   int `json:"index"`
 	LogTerm int `json:"log_term"`
 
 	Entries []Entry `json:"entries,omitempty"`
 	Commit  int     `json:"commit"`
 	OK      bool    `json:"ok"`
+	State   []byte  `json:"state,omitempty"` // only for Snapshot
 }
 
 // Saved is what has to survive a restart. Applied is how far the caller got
@@ -52,8 +55,10 @@ type Message struct {
 type Saved struct {
 	Term     int
 	VotedFor int
-	Log      []Entry
+	Log      []Entry // starts right after Base
 	Applied  int
+	Base     int // last entry that was dropped from the log
+	BaseTerm int
 }
 
 // Storage must have the data on disk by the time it returns.
@@ -61,6 +66,14 @@ type Storage interface {
 	SaveVote(term, votedFor int) error
 	// SaveLog replaces everything from index on.
 	SaveLog(index int, entries []Entry) error
+
+	// Compact drops the entries up to index, which have all been applied.
+	Compact(index, term int) error
+	// Snapshot returns the state after applying everything up to index.
+	Snapshot() (index int, data []byte, err error)
+	// Restore replaces the state, and drops the log up to index. With
+	// keepRest false it drops the entries after that too.
+	Restore(index, term int, data []byte, keepRest bool) error
 }
 
 // Times are in ticks. Followers wait several missed heartbeats before they
@@ -69,6 +82,7 @@ const (
 	heartbeatEvery = 2
 	minTimeout     = 10
 	maxTimeout     = 20
+	snapshotEvery  = 10 // per peer, at most
 )
 
 // maxEntries is per message. It's a variable so tests can make it tiny.
@@ -84,7 +98,8 @@ type Node struct {
 	VotedFor int // who got our vote this term, 0 for nobody
 	Commit   int // entries up to here are safe on a majority
 
-	log     []Entry // log[0] is a placeholder, so indexes start at 1
+	log     []Entry // log[0] stands in for entry number base
+	base    int
 	peers   []int
 	votes   map[int]bool
 	elapsed int
@@ -99,12 +114,14 @@ type Node struct {
 	match  map[int]int  // how far each peer's log is known to match
 	heard  map[int]bool // peers that replied since the last check
 	quorum int          // ticks since that check
+	wait   map[int]int  // ticks until a peer may get another snapshot
 }
 
 func New(id int, peers []int, saved Saved, storage Storage, seed int64) *Node {
 	n := &Node{
 		ID: id, Role: Follower, Term: saved.Term, VotedFor: saved.VotedFor, Commit: saved.Applied,
-		log: append([]Entry{{}}, saved.Log...), peers: peers, storage: storage,
+		base: saved.Base,
+		log:  append([]Entry{{Term: saved.BaseTerm}}, saved.Log...), peers: peers, storage: storage,
 		rand: rand.New(rand.NewSource(seed)),
 	}
 	n.resetTimer()
@@ -131,6 +148,9 @@ func (n *Node) Tick() {
 		}
 		n.quorum, n.heard = 0, map[int]bool{}
 	}
+	for p := range n.wait {
+		n.wait[p]--
+	}
 	if n.elapsed >= heartbeatEvery {
 		n.broadcast()
 	}
@@ -148,7 +168,7 @@ func (n *Node) Step(m Message) {
 		switch m.Type {
 		case VoteRequest:
 			n.send(Message{Type: VoteReply, To: m.From})
-		case Append:
+		case Append, Snapshot:
 			n.send(Message{Type: AppendReply, To: m.From})
 		}
 		return
@@ -163,6 +183,8 @@ func (n *Node) Step(m Message) {
 		n.onAppend(m)
 	case AppendReply:
 		n.onAppendReply(m)
+	case Snapshot:
+		n.onSnapshot(m)
 	}
 }
 
@@ -174,7 +196,12 @@ func (n *Node) Outbox() []Message {
 }
 
 func (n *Node) Entry(index int) Entry {
-	return n.log[index]
+	return n.log[index-n.base]
+}
+
+// Base is the last entry that's no longer in the log.
+func (n *Node) Base() int {
+	return n.base
 }
 
 // CaughtUp reports whether a leader's state is current once everything up
@@ -210,7 +237,7 @@ func (n *Node) majority() int {
 }
 
 func (n *Node) last() int {
-	return len(n.log) - 1
+	return n.base + len(n.log) - 1
 }
 
 // If saving fails, carrying on could mean voting twice or losing an entry
@@ -222,7 +249,7 @@ func (n *Node) saveVote() {
 }
 
 func (n *Node) saveLog(index int) {
-	if err := n.storage.SaveLog(index, n.log[index:]); err != nil {
+	if err := n.storage.SaveLog(index, n.log[index-n.base:]); err != nil {
 		panic(fmt.Sprintf("raft: saving log: %v", err))
 	}
 }

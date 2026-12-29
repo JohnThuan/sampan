@@ -24,6 +24,11 @@ const (
 	sendTimeout   = time.Second
 )
 
+// The log is cut back to keepEntries once it's twice that long. What's left
+// lets a control plane that was only gone briefly catch up without needing
+// a whole snapshot. It's a variable so tests can make it tiny.
+var keepEntries = 1000
+
 var (
 	ErrNotLeader = errors.New("not the leader")
 	errLost      = errors.New("lost the leadership before the change was saved")
@@ -130,6 +135,10 @@ func (c *Cluster) after() {
 		}
 	}
 
+	if c.applied < c.node.Base() {
+		log.Printf("control plane %d: caught up from a snapshot at entry %d", c.node.ID, c.node.Base())
+		c.applied = c.node.Base()
+	}
 	for c.applied < c.node.Commit {
 		c.applied++
 		e := c.node.Entry(c.applied)
@@ -151,6 +160,10 @@ func (c *Cluster) after() {
 				p.done <- errLost
 			}
 		}
+	}
+
+	if c.applied-c.node.Base() >= 2*keepEntries {
+		c.node.Compact(c.applied - keepEntries)
 	}
 
 	leading := c.node.CaughtUp(c.applied)

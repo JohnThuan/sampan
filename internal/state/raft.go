@@ -1,14 +1,21 @@
 package state
 
-import "github.com/JohnThuan/sampan/internal/raft"
+import (
+	"database/sql"
+	"encoding/json"
+	"fmt"
+	"strings"
+
+	"github.com/JohnThuan/sampan/internal/raft"
+)
 
 // The store doubles as Raft's disk. SQLite syncs every commit by default,
 // which is what Raft needs.
 
 func (s *Store) LoadRaft() (raft.Saved, error) {
 	var saved raft.Saved
-	err := s.db.QueryRow(`SELECT term, voted_for, applied FROM raft_state`).
-		Scan(&saved.Term, &saved.VotedFor, &saved.Applied)
+	err := s.db.QueryRow(`SELECT term, voted_for, applied, base, base_term FROM raft_state`).
+		Scan(&saved.Term, &saved.VotedFor, &saved.Applied, &saved.Base, &saved.BaseTerm)
 	if err != nil {
 		return saved, err
 	}
@@ -47,4 +54,141 @@ func (s *Store) SaveLog(index int, entries []raft.Entry) error {
 		}
 	}
 	return tx.Commit()
+}
+
+func (s *Store) Compact(index, term int) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := compact(tx, index, term); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func compact(tx *sql.Tx, index, term int) error {
+	if _, err := tx.Exec(`DELETE FROM raft_log WHERE idx <= ?`, index); err != nil {
+		return err
+	}
+	_, err := tx.Exec(`UPDATE raft_state SET base = ?, base_term = ?`, index, term)
+	return err
+}
+
+// These tables are the cluster's state. sqlite_sequence is in there so that
+// a restored copy hands out the same epochs as everyone else.
+var snapshotTables = []string{"jobs", "nodes", "tasks", "sqlite_sequence"}
+
+type table struct {
+	Columns []string `json:"columns"`
+	Rows    [][]any  `json:"rows"`
+}
+
+func (s *Store) Snapshot() (int, []byte, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return 0, nil, err
+	}
+	defer tx.Rollback()
+
+	var index int
+	if err := tx.QueryRow(`SELECT applied FROM raft_state`).Scan(&index); err != nil {
+		return 0, nil, err
+	}
+	dump := map[string]table{}
+	for _, name := range snapshotTables {
+		if dump[name], err = readTable(tx, name); err != nil {
+			return 0, nil, err
+		}
+	}
+	data, err := json.Marshal(dump)
+	return index, data, err
+}
+
+func readTable(tx *sql.Tx, name string) (table, error) {
+	var t table
+	rows, err := tx.Query(`SELECT * FROM ` + name)
+	if err != nil {
+		return t, err
+	}
+	defer rows.Close()
+	if t.Columns, err = rows.Columns(); err != nil {
+		return t, err
+	}
+	for rows.Next() {
+		row, ptrs := make([]any, len(t.Columns)), make([]any, len(t.Columns))
+		for i := range row {
+			ptrs[i] = &row[i]
+		}
+		if err := rows.Scan(ptrs...); err != nil {
+			return t, err
+		}
+		for i, v := range row {
+			if b, ok := v.([]byte); ok {
+				row[i] = string(b)
+			}
+		}
+		t.Rows = append(t.Rows, row)
+	}
+	return t, rows.Err()
+}
+
+func (s *Store) Restore(index, term int, data []byte, keepRest bool) error {
+	var dump map[string]table
+	dec := json.NewDecoder(strings.NewReader(string(data)))
+	dec.UseNumber() // a float can't hold every int64
+	if err := dec.Decode(&dump); err != nil {
+		return err
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	for _, name := range snapshotTables {
+		t, ok := dump[name]
+		if !ok {
+			return fmt.Errorf("snapshot has no table %s", name)
+		}
+		if err := writeTable(tx, name, t); err != nil {
+			return fmt.Errorf("table %s: %w", name, err)
+		}
+	}
+	if !keepRest {
+		if _, err := tx.Exec(`DELETE FROM raft_log`); err != nil {
+			return err
+		}
+	}
+	if err := compact(tx, index, term); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`UPDATE raft_state SET applied = ?`, index); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func writeTable(tx *sql.Tx, name string, t table) error {
+	if _, err := tx.Exec(`DELETE FROM ` + name); err != nil {
+		return err
+	}
+	marks := strings.TrimSuffix(strings.Repeat("?,", len(t.Columns)), ",")
+	insert := fmt.Sprintf(`INSERT INTO %s (%s) VALUES (%s)`, name, strings.Join(t.Columns, ", "), marks)
+	for _, row := range t.Rows {
+		for i, v := range row {
+			if n, ok := v.(json.Number); ok {
+				whole, err := n.Int64()
+				if err != nil {
+					return err
+				}
+				row[i] = whole
+			}
+		}
+		if _, err := tx.Exec(insert, row...); err != nil {
+			return err
+		}
+	}
+	return nil
 }

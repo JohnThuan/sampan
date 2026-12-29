@@ -15,6 +15,8 @@ const (
 	crashWindow  = 10 * time.Minute
 	maxBackoff   = time.Minute
 	forgetAfter  = time.Hour
+	pruneEvery   = time.Hour
+	keepEnded    = 24 * time.Hour
 )
 
 type Scheduler struct {
@@ -26,6 +28,7 @@ type Scheduler struct {
 	LastSeen func(node string) (at time.Time, heard bool)
 
 	noRoom map[string]bool
+	pruned time.Time
 }
 
 // Plan runs one pass of the control loop and returns the changes to make.
@@ -44,6 +47,10 @@ func (s *Scheduler) Plan(now time.Time) ([]state.Cmd, error) {
 		return nil, err
 	}
 	var cmds []state.Cmd
+	if now.Sub(s.pruned) > pruneEvery {
+		s.pruned = now
+		cmds = append(cmds, state.Cmd{Op: state.PruneTasks, At: now.Add(-keepEnded)})
+	}
 
 	alive, leased, draining := map[string]bool{}, map[string]bool{}, map[string]bool{}
 	var usable []state.Node
