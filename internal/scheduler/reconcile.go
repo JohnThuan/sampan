@@ -6,8 +6,9 @@ type Plan struct {
 	Start int
 	Stop  []state.Task
 
-	// Old tasks still waiting to be replaced, and whether the job is
-	// already in the middle of starting or stopping something.
+	// Old tasks still waiting to be replaced. A singleton's has to stop
+	// before anything can start. Busy means the job is already in the
+	// middle of starting or stopping something.
 	Old  []state.Task
 	Busy bool
 }
@@ -42,9 +43,13 @@ func Reconcile(job state.Job, tasks []state.Task, up, draining map[string]bool) 
 	if job.Singleton {
 		// Never overlap: the old copy has to be gone before a new one
 		// starts. If there are ever two, keep the newest.
-		plan.Stop = old
 		if extra > 0 {
 			plan.Stop = append(plan.Stop, current[:extra]...)
+		}
+		if job.Replicas == 0 {
+			plan.Stop = append(plan.Stop, old...)
+		} else {
+			plan.Old = old
 		}
 		if extra < 0 && len(old) == 0 && !stopping {
 			plan.Start = -extra

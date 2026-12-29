@@ -3,6 +3,7 @@ package state
 import (
 	"database/sql"
 	"encoding/json"
+	"strings"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -41,7 +42,18 @@ type Job struct {
 	Health    string   `json:"health"` // HTTP path; empty means a TCP check
 	Env       []string `json:"env"`
 	Secrets   []string `json:"secrets,omitempty"` // VARIABLE=secret-name
+	Volumes   []string `json:"volumes,omitempty"` // volume-name:/path
 	Version   int      `json:"-"`
+}
+
+// VolumeNames returns the job's volumes without their paths.
+func (j Job) VolumeNames() []string {
+	var names []string
+	for _, v := range j.Volumes {
+		name, _, _ := strings.Cut(v, ":")
+		names = append(names, name)
+	}
+	return names
 }
 
 type Node struct {
@@ -90,6 +102,10 @@ CREATE TABLE IF NOT EXISTS tasks (
 CREATE TABLE IF NOT EXISTS secrets (
 	name  TEXT PRIMARY KEY,
 	value TEXT NOT NULL -- encrypted
+);
+CREATE TABLE IF NOT EXISTS volumes (
+	name TEXT PRIMARY KEY,
+	node TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS raft_log (
 	idx  INTEGER PRIMARY KEY,
@@ -158,6 +174,11 @@ func (s *Store) Jobs() (map[string]Job, error) {
 // Secrets returns the encrypted values by name.
 func (s *Store) Secrets() (map[string]string, error) {
 	return s.pairs(`SELECT name, value FROM secrets`)
+}
+
+// Volumes returns which node each volume is on.
+func (s *Store) Volumes() (map[string]string, error) {
+	return s.pairs(`SELECT name, node FROM volumes`)
 }
 
 func (s *Store) pairs(query string) (map[string]string, error) {

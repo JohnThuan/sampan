@@ -16,6 +16,7 @@ type Spec struct {
 	Health    string   `json:"health"`
 	Singleton bool     `json:"singleton"`
 	Env       []string `json:"env"`
+	Volumes   []string `json:"volumes,omitempty"`
 	Registry  *Login   `json:"registry,omitempty"`
 
 	// Problem says why the task can't be started right now.

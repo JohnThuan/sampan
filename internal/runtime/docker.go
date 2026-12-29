@@ -146,6 +146,12 @@ func (d *Docker) create(spec Spec) (int, []byte, error) {
 		config["ExposedPorts"] = map[string]any{port: struct{}{}}
 		host["PortBindings"] = map[string]any{port: []map[string]string{{"HostIp": d.ip, "HostPort": ""}}}
 	}
+	var mounts []map[string]string
+	for _, v := range spec.Volumes {
+		name, path, _ := strings.Cut(v, ":")
+		mounts = append(mounts, map[string]string{"Type": "volume", "Source": "sampan-" + name, "Target": path})
+	}
+	host["Mounts"] = mounts
 	if spec.GPU > 0 {
 		host["DeviceRequests"] = []map[string]any{{
 			"Driver":       "nvidia",

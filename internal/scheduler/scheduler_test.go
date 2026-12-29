@@ -208,6 +208,31 @@ func TestSingletonUpdateNeverOverlaps(t *testing.T) {
 	c.want(1, state.Pending)
 }
 
+func TestVolumeKeepsAJobOnItsNode(t *testing.T) {
+	c := newCluster(t, state.Job{Name: "db", Replicas: 1, Singleton: true, Volumes: []string{"data:/data"}})
+	c.run(1, "A", "B")
+	c.settle()
+	home := c.tasks(state.Running)[0].Node
+	other := map[string]string{"A": "B", "B": "A"}[home]
+
+	// Draining can't move it, so it has to keep running.
+	c.apply(state.Cmd{Op: state.DrainNode, ID: home})
+	c.run(5, "A", "B")
+	c.want(1, state.Running)
+	c.apply(state.Cmd{Op: state.UndrainNode, ID: home})
+
+	// With its node gone it waits, instead of starting empty somewhere else.
+	c.run(60, other)
+	c.want(0, state.Pending)
+
+	// Unless we say the data is lost.
+	c.apply(state.Cmd{Op: state.FreeVolume, ID: "data"})
+	c.run(1, other)
+	if got := c.tasks(state.Pending); len(got) != 1 || got[0].Node != other {
+		t.Fatalf("want a new task on %s, got %+v", other, got)
+	}
+}
+
 func TestCrashLoopBacksOff(t *testing.T) {
 	c := newCluster(t, state.Job{Name: "bad", Replicas: 1})
 	starts := 0

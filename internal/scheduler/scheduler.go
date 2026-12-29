@@ -46,6 +46,10 @@ func (s *Scheduler) Plan(now time.Time) ([]state.Cmd, error) {
 	if err != nil {
 		return nil, err
 	}
+	volumes, err := s.Store.Volumes()
+	if err != nil {
+		return nil, err
+	}
 	var cmds []state.Cmd
 	if now.Sub(s.pruned) > pruneEvery {
 		s.pruned = now
@@ -92,6 +96,17 @@ func (s *Scheduler) Plan(now time.Time) ([]state.Cmd, error) {
 		for _, t := range plan.Stop {
 			cmds = append(cmds, state.Cmd{Op: state.StopTask, ID: t.ID, At: now})
 		}
+		usable := withVolumes(usable, job, volumes)
+		if job.Singleton && len(plan.Old) > 0 {
+			// Only stop it if there's somewhere to go. Otherwise draining a
+			// node would just take the job down.
+			old, ok := s.makeRoom(job, plan, usable, tasks, jobs)
+			if ok {
+				cmds = append(cmds, state.Cmd{Op: state.StopTask, ID: old.ID, At: now})
+			}
+			s.logNoRoom(name, !ok)
+			continue
+		}
 		if plan.Start == 0 {
 			continue
 		}
@@ -118,11 +133,32 @@ func (s *Scheduler) Plan(now time.Time) ([]state.Cmd, error) {
 			}
 			s.logNoRoom(name, false)
 			t := state.Task{ID: newID(name), Job: name, Node: node, State: state.Pending, Version: job.Version}
+			for _, v := range job.VolumeNames() {
+				cmds = append(cmds, state.Cmd{Op: state.BindVolume, ID: v, Addr: node, At: now})
+			}
 			cmds = append(cmds, state.Cmd{Op: state.AddTask, Task: &t, At: now})
 			tasks = append(tasks, t)
 		}
 	}
 	return cmds, nil
+}
+
+// withVolumes leaves only the nodes that have all of a job's volumes. One
+// that isn't anywhere yet can go on any node.
+func withVolumes(nodes []state.Node, job state.Job, volumes map[string]string) []state.Node {
+	var out []state.Node
+	for _, n := range nodes {
+		ok := true
+		for _, v := range job.VolumeNames() {
+			if at := volumes[v]; at != "" && at != n.Name {
+				ok = false
+			}
+		}
+		if ok {
+			out = append(out, n)
+		}
+	}
+	return out
 }
 
 // makeRoom picks an old task to stop when a full cluster has no space for its
