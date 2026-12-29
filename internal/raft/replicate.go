@@ -8,11 +8,20 @@ func (n *Node) Propose(data []byte) (index int, ok bool) {
 	if n.Role != Leader {
 		return 0, false
 	}
-	n.log = append(n.log, Entry{Term: n.Term, Data: data})
-	n.saveLog(n.last())
+	return n.append(Entry{Data: data}), true
+}
+
+func (n *Node) append(e Entry) int {
+	e.Term = n.Term
+	n.log = append(n.log, e)
+	index := n.last()
+	n.saveLog(index)
+	if e.Members != nil {
+		n.updateMembers()
+	}
 	n.broadcast()
 	n.advanceCommit()
-	return n.last(), true
+	return index
 }
 
 func (n *Node) broadcast() {
@@ -39,6 +48,7 @@ func (n *Node) sendAppend(peer int) {
 // leader's right up to where they start.
 func (n *Node) onAppend(m Message) {
 	n.becomeFollower(m.Term)
+	n.leader = m.From
 	n.resetTimer()
 
 	if m.Index > n.last() {
@@ -72,6 +82,7 @@ func (n *Node) onAppend(m Message) {
 		keep := at - n.base
 		n.log = append(n.log[:keep:keep], m.Entries[i:]...)
 		n.saveLog(at)
+		n.updateMembers() // the entries we cut off may have changed them too
 		break
 	}
 
@@ -81,7 +92,7 @@ func (n *Node) onAppend(m Message) {
 }
 
 func (n *Node) onAppendReply(m Message) {
-	if n.Role != Leader {
+	if n.Role != Leader || !n.isMember(m.From) {
 		return
 	}
 	n.heard[m.From] = true
@@ -106,7 +117,10 @@ func (n *Node) onAppendReply(m Message) {
 
 // advanceCommit finds the newest entry that a majority has.
 func (n *Node) advanceCommit() {
-	have := []int{n.last()}
+	var have []int
+	if n.isMember(n.ID) {
+		have = append(have, n.last())
+	}
 	for _, p := range n.peers {
 		have = append(have, n.match[p])
 	}
@@ -117,5 +131,10 @@ func (n *Node) advanceCommit() {
 	// it (figure 8 in the paper), so only count entries from our own term.
 	if index > n.Commit && n.Entry(index).Term == n.Term {
 		n.Commit = index
+		if !n.isMember(n.ID) && n.membersAt <= n.Commit {
+			// We were removed, and that's now final. Pass on the news first.
+			n.broadcast()
+			n.becomeFollower(n.Term)
+		}
 	}
 }

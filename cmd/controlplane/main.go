@@ -22,6 +22,8 @@ func main() {
 	addr := flag.String("addr", "127.0.0.1:7070", "address to listen on")
 	db := flag.String("db", "sampan.db", "database file")
 	id := flag.Int("id", 1, "this control plane's number, starting at 1")
+	url := flag.String("url", "", "how the others reach this one (default http:// plus -addr)")
+	join := flag.Bool("join", false, "wait to be added to a running cluster")
 	peerList := flag.String("peers", "", "the other control planes, like 2=http://10.0.0.2:7070,3=http://10.0.0.3:7070")
 	spread := flag.Bool("spread", false, "spread tasks out instead of packing them")
 	flag.DurationVar(&state.NodeTimeout, "node-timeout", state.NodeTimeout, "silence before a node counts as dead")
@@ -29,9 +31,16 @@ func main() {
 	if state.NodeTimeout >= state.LeaseTTL {
 		log.Fatalf("-node-timeout must be below the %v lease", state.LeaseTTL)
 	}
-	peers, err := parsePeers(*id, *peerList)
+	if *url == "" {
+		*url = "http://" + *addr
+	}
+	members, err := parsePeers(*id, *peerList)
 	if err != nil {
 		log.Fatal(err)
+	}
+	members[*id] = *url
+	if *join {
+		members = nil
 	}
 
 	token := os.Getenv("SAMPAN_TOKEN")
@@ -47,7 +56,7 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	c, err := cluster.Start(*id, peers, token, store)
+	c, err := cluster.Start(*id, *url, members, token, store)
 	if err != nil {
 		log.Fatal(err)
 	}

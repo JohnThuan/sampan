@@ -44,7 +44,7 @@ func TestRestoredCopyStaysIdentical(t *testing.T) {
 	if err != nil || index != 2 {
 		t.Fatalf("snapshot at %d: %v", index, err)
 	}
-	if err := b.Restore(index, 1, data, false); err != nil {
+	if err := b.Restore(raft.Message{Index: index, LogTerm: 1, State: data, Members: map[int]string{1: "a"}}, false); err != nil {
 		t.Fatal(err)
 	}
 	apply(a, 3, task("t3"))
@@ -59,7 +59,10 @@ func TestRestoredCopyStaysIdentical(t *testing.T) {
 		t.Fatalf("t3 should be number 3: %+v", tasks)
 	}
 
-	a.Compact(2, 1)
+	if saved, err := b.LoadRaft(); err != nil || saved.Applied != 3 || saved.Members[1] != "a" {
+		t.Fatalf("restored copy: %+v, %v", saved, err)
+	}
+	a.Compact(2, 1, nil)
 	saved, err := a.LoadRaft()
 	if err != nil || saved.Base != 2 || saved.BaseTerm != 1 || len(saved.Log) != 1 || saved.Log[0].Term != 2 {
 		t.Fatalf("after compacting: %+v, %v", saved, err)

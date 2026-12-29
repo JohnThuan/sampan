@@ -15,7 +15,7 @@ import (
 
 // lead starts a control plane with no peers and waits for it to elect itself.
 func lead(t *testing.T, store *state.Store) *cluster.Cluster {
-	c, err := cluster.Start(1, nil, "", store)
+	c, err := cluster.Start(1, "http://x", map[int]string{1: "http://x"}, "", store)
 	if err != nil {
 		t.Fatal(err)
 	}

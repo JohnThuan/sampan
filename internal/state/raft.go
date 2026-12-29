@@ -1,6 +1,7 @@
 package state
 
 import (
+	"bytes"
 	"database/sql"
 	"encoding/json"
 	"fmt"
@@ -14,24 +15,36 @@ import (
 
 func (s *Store) LoadRaft() (raft.Saved, error) {
 	var saved raft.Saved
-	err := s.db.QueryRow(`SELECT term, voted_for, applied, base, base_term FROM raft_state`).
-		Scan(&saved.Term, &saved.VotedFor, &saved.Applied, &saved.Base, &saved.BaseTerm)
+	var members []byte
+	err := s.db.QueryRow(`SELECT term, voted_for, applied, base, base_term, members FROM raft_state`).
+		Scan(&saved.Term, &saved.VotedFor, &saved.Applied, &saved.Base, &saved.BaseTerm, &members)
 	if err != nil {
 		return saved, err
 	}
-	rows, err := s.db.Query(`SELECT term, data FROM raft_log ORDER BY idx`)
+	if err := json.Unmarshal(members, &saved.Members); err != nil {
+		return saved, err
+	}
+	rows, err := s.db.Query(`SELECT term, data, members FROM raft_log ORDER BY idx`)
 	if err != nil {
 		return saved, err
 	}
 	defer rows.Close()
 	for rows.Next() {
 		var e raft.Entry
-		if err := rows.Scan(&e.Term, &e.Data); err != nil {
+		if err := rows.Scan(&e.Term, &e.Data, &members); err != nil {
+			return saved, err
+		}
+		if err := json.Unmarshal(members, &e.Members); err != nil {
 			return saved, err
 		}
 		saved.Log = append(saved.Log, e)
 	}
 	return saved, rows.Err()
+}
+
+// SaveMembers records the group a brand new control plane starts out with.
+func (s *Store) SaveMembers(members map[int]string) error {
+	return s.Compact(0, 0, members)
 }
 
 func (s *Store) SaveVote(term, votedFor int) error {
@@ -49,30 +62,40 @@ func (s *Store) SaveLog(index int, entries []raft.Entry) error {
 		return err
 	}
 	for i, e := range entries {
-		if _, err := tx.Exec(`INSERT INTO raft_log (idx, term, data) VALUES (?, ?, ?)`, index+i, e.Term, e.Data); err != nil {
+		members, err := json.Marshal(e.Members)
+		if err != nil {
+			return err
+		}
+		_, err = tx.Exec(`INSERT INTO raft_log (idx, term, data, members) VALUES (?, ?, ?, ?)`,
+			index+i, e.Term, e.Data, string(members))
+		if err != nil {
 			return err
 		}
 	}
 	return tx.Commit()
 }
 
-func (s *Store) Compact(index, term int) error {
+func (s *Store) Compact(index, term int, members map[int]string) error {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	if err := compact(tx, index, term); err != nil {
+	if err := compact(tx, index, term, members); err != nil {
 		return err
 	}
 	return tx.Commit()
 }
 
-func compact(tx *sql.Tx, index, term int) error {
+func compact(tx *sql.Tx, index, term int, members map[int]string) error {
+	who, err := json.Marshal(members)
+	if err != nil {
+		return err
+	}
 	if _, err := tx.Exec(`DELETE FROM raft_log WHERE idx <= ?`, index); err != nil {
 		return err
 	}
-	_, err := tx.Exec(`UPDATE raft_state SET base = ?, base_term = ?`, index, term)
+	_, err = tx.Exec(`UPDATE raft_state SET base = ?, base_term = ?, members = ?`, index, term, string(who))
 	return err
 }
 
@@ -134,9 +157,10 @@ func readTable(tx *sql.Tx, name string) (table, error) {
 	return t, rows.Err()
 }
 
-func (s *Store) Restore(index, term int, data []byte, keepRest bool) error {
+func (s *Store) Restore(m raft.Message, keepRest bool) error {
+	index, term, members := m.Index, m.LogTerm, m.Members
 	var dump map[string]table
-	dec := json.NewDecoder(strings.NewReader(string(data)))
+	dec := json.NewDecoder(bytes.NewReader(m.State))
 	dec.UseNumber() // a float can't hold every int64
 	if err := dec.Decode(&dump); err != nil {
 		return err
@@ -161,7 +185,7 @@ func (s *Store) Restore(index, term int, data []byte, keepRest bool) error {
 			return err
 		}
 	}
-	if err := compact(tx, index, term); err != nil {
+	if err := compact(tx, index, term, members); err != nil {
 		return err
 	}
 	if _, err := tx.Exec(`UPDATE raft_state SET applied = ?`, index); err != nil {

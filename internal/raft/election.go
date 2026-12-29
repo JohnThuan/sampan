@@ -3,6 +3,7 @@ package raft
 // startElection asks everyone for their vote in a new term.
 func (n *Node) startElection() {
 	n.Role = Candidate
+	n.leader = 0
 	n.Term++
 	n.VotedFor = n.ID
 	n.votes = map[int]bool{n.ID: true}
@@ -42,7 +43,7 @@ func (n *Node) onVoteReply(m Message) {
 }
 
 func (n *Node) countVotes() {
-	if len(n.votes) >= n.majority() {
+	if n.count(n.votes) >= n.majority() {
 		n.becomeLeader()
 	}
 }
@@ -51,12 +52,12 @@ func (n *Node) becomeLeader() {
 	n.Role = Leader
 	n.votes = nil
 	n.quorum = 0
-	n.heard, n.next, n.match, n.wait = map[int]bool{}, map[int]int{}, map[int]int{}, map[int]int{}
+	n.heard, n.next, n.match, n.wait = map[int]bool{n.ID: true}, map[int]int{}, map[int]int{}, map[int]int{}
 	for _, p := range n.peers {
 		n.next[p] = n.last() + 1
 	}
 	// Entries from older terms only count as committed once one from this
 	// term is on top of them, so add an empty one right away.
 	n.first = n.last() + 1
-	n.Propose(nil)
+	n.append(Entry{})
 }

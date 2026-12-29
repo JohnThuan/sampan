@@ -44,6 +44,21 @@ A control plane that was away too long needs entries nobody has anymore. The lea
 - **Don't throw away newer entries.** If a late snapshot arrives and our log already goes past it, the rest has to stay. The leader may have counted on us having it.
 - **SQLite's counters are in the snapshot too.** Task epochs come from one. A restored copy that started counting from a different number would give the same task a different epoch than everyone else.
 
+## Changing members (`members.go`)
+
+Going straight from 3 members to 5 is unsafe. For a moment some nodes know the old group and some the new one, and each could elect its own leader:
+
+```
+old group:  1 2 3        1 and 2 are a majority
+new group:  1 2 3 4 5    3, 4 and 5 are a majority too, and share nobody
+```
+
+With one change at a time, any two majorities always share a node.
+
+- **A change counts as soon as it's in the log,** not when it's committed. If the entry gets cut off again, so does the change.
+- **A new leader can't change members until it has committed an entry of its own.** Otherwise two leaders in a row could each build on a different unfinished change.
+- **A removed leader doesn't count itself,** and steps down once its removal is final.
+
 ## How it's tested
 
 A node has no clock, network or goroutines, only `Tick` and `Step`. So a test can run a whole cluster in one loop, and the same seed gives the same run every time. etcd's Raft is built this way too.
@@ -68,5 +83,5 @@ Then delete the body of `election.go` and write it again yourself.
 
 ## What's missing
 
-- **Changing members:** the three control planes are fixed at startup.
-- **Pre-vote:** a node that was cut off comes back with a high term and forces a new election. It's harmless, but it costs about a second or two.
+- **Pre-vote:** a node that was cut off comes back with a high term. The others ignore its vote requests while they have a leader, but the leader steps down once it sees that term, so there's still one extra election. It costs a second or two.
+- **Learners:** a new member counts toward the majority before it has caught up. Adding one while another is down can stall changes until it has.

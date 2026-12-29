@@ -74,7 +74,7 @@ deploy() {
     rm -f "$out"/*.service
     # Leave some memory for the system.
     unit agent "/opt/sampan/agent -node $node -ip ${ips[$i]} -server $servers -mem 1300" >"$out/sampan-agent.service"
-    unit "control plane" "/opt/sampan/controlplane -id $((i + 1)) -peers $peers -addr 0.0.0.0:7070 -db /var/lib/sampan/raft.db" >"$out/sampan-controlplane.service"
+    unit "control plane" "/opt/sampan/controlplane -id $((i + 1)) -url http://${ips[$i]}:7070 -peers $peers -addr 0.0.0.0:7070 -db /var/lib/sampan/raft.db" >"$out/sampan-controlplane.service"
     if [ "$node" = sampan-1 ]; then
       unit "load balancer" "/opt/sampan/lb -server $servers $LB_ARGS" >"$out/sampan-lb.service"
     fi

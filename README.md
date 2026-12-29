@@ -63,10 +63,21 @@ The dashboard is at http://localhost:7070. No Docker? Add `-fake` to the agents 
 
 The control plane won't listen outside localhost unless `SAMPAN_TOKEN` is set. The token isn't encrypted on the way, so keep port 7070 on a private network.
 
+## Changing the control planes
+
+You can add, remove or replace them while everything runs. Start the new one with `-join` and an empty database, then add it:
+
+```
+bin/controlplane -id 4 -addr 10.0.0.4:7070 -join
+bin/sampan control add 4 http://10.0.0.4:7070
+bin/sampan control remove 2
+```
+
+Only one changes at a time. Don't reuse the id of one you removed unless you delete its database first.
+
 ## What it doesn't do
 
 - The load balancer is a single point of failure.
-- The set of control planes is fixed when they start.
-- If two of three control planes are down, running tasks keep serving, but nothing new gets scheduled and singletons stop after 10 seconds.
+- With two of three control planes down, running tasks keep serving, but nothing new gets scheduled and singletons stop after 10 seconds. That one can't be fixed: without a majority, there's no telling whether the others are dead or just cut off. Run five to survive losing two.
 - No private image registries, volumes or secrets. Environment variables sit in SQLite as plain text.
 - On a full cluster, a rolling update stops an old copy before starting its replacement, one at a time. A job with one copy is down while that happens.

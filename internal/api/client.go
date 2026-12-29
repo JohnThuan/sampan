@@ -19,9 +19,12 @@ type Client struct {
 	URLs  string // separated by commas
 	Token string
 
-	mu   sync.Mutex
-	good int // the one that worked last time
+	mu      sync.Mutex
+	good    string   // the one that worked last time
+	learned []string // others the leader told us about
 }
+
+const serversHeader = "X-Sampan-Servers"
 
 var httpClient = &http.Client{Timeout: time.Second}
 
@@ -35,6 +38,14 @@ func (c *Client) Drain(node string) error {
 
 func (c *Client) Undrain(node string) error {
 	return c.do("POST", "/nodes/"+url.PathEscape(node)+"/undrain", nil, nil)
+}
+
+func (c *Client) AddControl(id int, url string) error {
+	return c.do("POST", "/control", ControlPlane{ID: id, URL: url}, nil)
+}
+
+func (c *Client) RemoveControl(id int) error {
+	return c.do("DELETE", fmt.Sprintf("/control/%d", id), nil, nil)
 }
 
 func (c *Client) Services() (map[string]Service, error) {
@@ -61,18 +72,12 @@ func (c *Client) do(method, path string, in, out any) error {
 	if err != nil {
 		return err
 	}
-	urls := strings.Split(c.URLs, ",")
-	c.mu.Lock()
-	start := c.good
-	c.mu.Unlock()
-
-	for i := range urls {
-		at := (start + i) % len(urls)
+	for _, url := range c.servers() {
 		var retry bool
-		retry, err = c.try(method, strings.TrimRight(urls[at], "/")+path, body, out)
+		retry, err = c.try(method, url+path, body, out)
 		if err == nil {
 			c.mu.Lock()
-			c.good = at
+			c.good = url
 			c.mu.Unlock()
 			return nil
 		}
@@ -81,6 +86,22 @@ func (c *Client) do(method, path string, in, out any) error {
 		}
 	}
 	return err
+}
+
+// servers lists every control plane once, the last good one first.
+func (c *Client) servers() []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var out []string
+	seen := map[string]bool{"": true}
+	for _, url := range append(append([]string{c.good}, strings.Split(c.URLs, ",")...), c.learned...) {
+		url = strings.TrimRight(url, "/")
+		if !seen[url] {
+			seen[url] = true
+			out = append(out, url)
+		}
+	}
+	return out
 }
 
 func (c *Client) try(method, url string, body []byte, out any) (retry bool, err error) {
@@ -96,6 +117,11 @@ func (c *Client) try(method, url string, body []byte, out any) (retry bool, err 
 		return true, err
 	}
 	defer resp.Body.Close()
+	if list := resp.Header.Get(serversHeader); list != "" {
+		c.mu.Lock()
+		c.learned = strings.Split(list, ",")
+		c.mu.Unlock()
+	}
 	if resp.StatusCode >= 300 {
 		msg, _ := io.ReadAll(resp.Body)
 		retry := resp.StatusCode == http.StatusMisdirectedRequest || resp.StatusCode >= 500

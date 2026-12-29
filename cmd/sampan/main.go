@@ -4,6 +4,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
 	"text/tabwriter"
 
@@ -16,6 +17,8 @@ const usage = `usage:
   sampan status                              show nodes and tasks
   sampan drain <node>                        move everything off a node
   sampan undrain <node>                      let it take work again
+  sampan control add <id> <url>              add a control plane started with -join
+  sampan control remove <id>                 remove one, then stop it
 
 run flags:
   --replicas N     copies to keep running (default 1, 0 stops the job)
@@ -62,6 +65,10 @@ func main() {
 		err = client.Drain(arg)
 	case cmd == "undrain" && arg != "":
 		err = client.Undrain(arg)
+	case cmd == "control" && arg == "add" && len(os.Args) == 5:
+		err = client.AddControl(number(os.Args[3]), os.Args[4])
+	case cmd == "control" && arg == "remove" && len(os.Args) == 4:
+		err = client.RemoveControl(number(os.Args[3]))
 	default:
 		fmt.Println(usage)
 		os.Exit(2)
@@ -70,6 +77,15 @@ func main() {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
+}
+
+func number(s string) int {
+	n, err := strconv.Atoi(s)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "%q is not a number\n", s)
+		os.Exit(2)
+	}
+	return n
 }
 
 func run(client *api.Client, name string, args []string) error {
@@ -98,7 +114,15 @@ func status(client *api.Client) error {
 		return err
 	}
 	w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(w, "NODE\tSTATE\tCPU\tMEM\tGPU")
+	fmt.Fprintln(w, "CONTROL\tURL\tROLE")
+	for _, c := range st.Control {
+		role := "follower"
+		if c.Leader {
+			role = "leader"
+		}
+		fmt.Fprintf(w, "%d\t%s\t%s\n", c.ID, c.URL, role)
+	}
+	fmt.Fprintln(w, "\nNODE\tSTATE\tCPU\tMEM\tGPU")
 	for _, n := range st.Nodes {
 		s := "alive"
 		if n.Draining {

@@ -89,7 +89,8 @@ CREATE TABLE IF NOT EXISTS tasks (
 CREATE TABLE IF NOT EXISTS raft_log (
 	idx  INTEGER PRIMARY KEY,
 	term INTEGER NOT NULL,
-	data BLOB
+	data BLOB,
+	members TEXT NOT NULL DEFAULT 'null'
 );
 CREATE TABLE IF NOT EXISTS raft_state (
 	id        INTEGER PRIMARY KEY CHECK (id = 1),
@@ -97,7 +98,8 @@ CREATE TABLE IF NOT EXISTS raft_state (
 	voted_for INTEGER NOT NULL DEFAULT 0,
 	applied   INTEGER NOT NULL DEFAULT 0,
 	base      INTEGER NOT NULL DEFAULT 0,
-	base_term INTEGER NOT NULL DEFAULT 0
+	base_term INTEGER NOT NULL DEFAULT 0,
+	members   TEXT NOT NULL DEFAULT 'null'
 );
 INSERT OR IGNORE INTO raft_state (id) VALUES (1);
 CREATE INDEX IF NOT EXISTS tasks_state ON tasks (state);`

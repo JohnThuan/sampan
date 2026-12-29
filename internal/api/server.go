@@ -8,11 +8,16 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"net/url"
 	"regexp"
+	"sort"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/JohnThuan/sampan/internal/cluster"
+	"github.com/JohnThuan/sampan/internal/health"
 	"github.com/JohnThuan/sampan/internal/metrics"
 	"github.com/JohnThuan/sampan/internal/runtime"
 	"github.com/JohnThuan/sampan/internal/state"
@@ -39,6 +44,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /nodes/{name}/drain", s.auth(s.drain(true)))
 	mux.HandleFunc("POST /nodes/{name}/undrain", s.auth(s.drain(false)))
 	mux.HandleFunc("POST /raft", s.auth(s.Cluster.Receive))
+	mux.HandleFunc("POST /control", s.auth(s.addControl))
+	mux.HandleFunc("DELETE /control/{id}", s.auth(s.removeControl))
 	mux.HandleFunc("GET /services", s.services)
 	mux.HandleFunc("GET /status", s.status)
 	mux.HandleFunc("GET /metrics", metrics.Handler)
@@ -143,6 +150,7 @@ func (s *Server) heartbeat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.Cluster.Saw(req.Node, now)
+	s.tellServers(w)
 	writeJSON(w, resp)
 }
 
@@ -234,13 +242,61 @@ func (s *Server) drain(on bool) http.HandlerFunc {
 	}
 }
 
+func (s *Server) addControl(w http.ResponseWriter, r *http.Request) {
+	var cp ControlPlane
+	if !s.leading(w) || !readJSON(w, r, &cp) {
+		return
+	}
+	u, err := url.Parse(cp.URL)
+	if err != nil || u.Scheme != "http" || u.Host == "" || u.Path != "" || cp.ID < 1 {
+		http.Error(w, "need an id from 1 up and a URL like http://10.0.0.4:7070", http.StatusBadRequest)
+		return
+	}
+	// It counts toward the majority as soon as it's in. Adding one that isn't
+	// running could leave the cluster unable to do anything, undoing this too.
+	if !health.Check(u.Host, "/metrics", time.Second) {
+		http.Error(w, "can't reach "+cp.URL+", start it with -join first", http.StatusBadRequest)
+		return
+	}
+	s.changed(w, s.Cluster.AddMember(cp.ID, cp.URL))
+}
+
+func (s *Server) removeControl(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.Atoi(r.PathValue("id"))
+	if err != nil {
+		http.Error(w, "bad id", http.StatusBadRequest)
+		return
+	}
+	s.changed(w, s.Cluster.RemoveMember(id))
+}
+
+func (s *Server) changed(w http.ResponseWriter, err error) {
+	if errors.Is(err, cluster.ErrNotLeader) {
+		fail(w, err)
+	} else if err != nil {
+		http.Error(w, err.Error(), http.StatusConflict)
+	} else {
+		w.WriteHeader(http.StatusNoContent)
+	}
+}
+
 // Only the leader knows which nodes are alive, so only it answers questions.
 func (s *Server) leading(w http.ResponseWriter) bool {
 	if !s.Cluster.Leading() {
 		fail(w, cluster.ErrNotLeader)
 		return false
 	}
+	s.tellServers(w)
 	return true
+}
+
+// tellServers lets clients find control planes that were added later.
+func (s *Server) tellServers(w http.ResponseWriter) {
+	var urls []string
+	for _, u := range s.Cluster.Members() {
+		urls = append(urls, u)
+	}
+	w.Header().Set(serversHeader, strings.Join(urls, ","))
 }
 
 func (s *Server) alive(node string) bool {
@@ -288,6 +344,10 @@ func (s *Server) status(w http.ResponseWriter, r *http.Request) {
 	}
 
 	out := Status{Nodes: []NodeStatus{}, Tasks: []TaskStatus{}}
+	for id, url := range s.Cluster.Members() {
+		out.Control = append(out.Control, ControlPlane{ID: id, URL: url, Leader: id == s.Cluster.ID()})
+	}
+	sort.Slice(out.Control, func(i, j int) bool { return out.Control[i].ID < out.Control[j].ID })
 	index := map[string]int{}
 	for i, n := range nodes {
 		index[n.Name] = i

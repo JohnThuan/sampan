@@ -52,7 +52,14 @@ type TaskStatus struct {
 	Addr  string `json:"addr"`
 }
 
+type ControlPlane struct {
+	ID     int    `json:"id"`
+	URL    string `json:"url"`
+	Leader bool   `json:"leader"`
+}
+
 type Status struct {
-	Nodes []NodeStatus `json:"nodes"`
-	Tasks []TaskStatus `json:"tasks"`
+	Control []ControlPlane `json:"control"`
+	Nodes   []NodeStatus   `json:"nodes"`
+	Tasks   []TaskStatus   `json:"tasks"`
 }

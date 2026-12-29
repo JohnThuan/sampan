@@ -1,6 +1,6 @@
 // Package raft keeps a list of entries identical on several machines, as
-// long as a majority of them is up. It follows the Raft paper, minus
-// membership changes.
+// long as a majority of them is up. It follows the Raft paper, with members
+// changing one at a time.
 package raft
 
 import (
@@ -29,6 +29,8 @@ const (
 type Entry struct {
 	Term int    `json:"term"`
 	Data []byte `json:"data"` // nil for the empty entry a new leader adds
+	// Members, if set, is who's in the cluster from this entry on.
+	Members map[int]string `json:"members,omitempty"`
 }
 
 type Message struct {
@@ -47,7 +49,10 @@ type Message struct {
 	Entries []Entry `json:"entries,omitempty"`
 	Commit  int     `json:"commit"`
 	OK      bool    `json:"ok"`
-	State   []byte  `json:"state,omitempty"` // only for Snapshot
+
+	// Only for Snapshot.
+	State   []byte         `json:"state,omitempty"`
+	Members map[int]string `json:"members,omitempty"`
 }
 
 // Saved is what has to survive a restart. Applied is how far the caller got
@@ -59,6 +64,7 @@ type Saved struct {
 	Applied  int
 	Base     int // last entry that was dropped from the log
 	BaseTerm int
+	Members  map[int]string // as of Base; empty for a node waiting to be added
 }
 
 // Storage must have the data on disk by the time it returns.
@@ -68,12 +74,12 @@ type Storage interface {
 	SaveLog(index int, entries []Entry) error
 
 	// Compact drops the entries up to index, which have all been applied.
-	Compact(index, term int) error
+	Compact(index, term int, members map[int]string) error
 	// Snapshot returns the state after applying everything up to index.
 	Snapshot() (index int, data []byte, err error)
 	// Restore replaces the state, and drops the log up to index. With
 	// keepRest false it drops the entries after that too.
-	Restore(index, term int, data []byte, keepRest bool) error
+	Restore(m Message, keepRest bool) error
 }
 
 // Times are in ticks. Followers wait several missed heartbeats before they
@@ -100,10 +106,17 @@ type Node struct {
 
 	log     []Entry // log[0] stands in for entry number base
 	base    int
-	peers   []int
+	leader  int // who we last heard from as leader, 0 if we gave up on them
 	votes   map[int]bool
 	elapsed int
 	timeout int
+
+	// A change of members counts as soon as it's in the log, committed or not.
+	members     map[int]string
+	membersAt   int // the entry it came from
+	baseMembers map[int]string
+	peers       []int // the members without us
+
 	rand    *rand.Rand
 	storage Storage
 	out     []Message
@@ -117,13 +130,14 @@ type Node struct {
 	wait   map[int]int  // ticks until a peer may get another snapshot
 }
 
-func New(id int, peers []int, saved Saved, storage Storage, seed int64) *Node {
+func New(id int, saved Saved, storage Storage, seed int64) *Node {
 	n := &Node{
 		ID: id, Role: Follower, Term: saved.Term, VotedFor: saved.VotedFor, Commit: saved.Applied,
-		base: saved.Base,
-		log:  append([]Entry{{Term: saved.BaseTerm}}, saved.Log...), peers: peers, storage: storage,
-		rand: rand.New(rand.NewSource(seed)),
+		base: saved.Base, baseMembers: saved.Members,
+		log:     append([]Entry{{Term: saved.BaseTerm}}, saved.Log...),
+		storage: storage, rand: rand.New(rand.NewSource(seed)),
 	}
+	n.updateMembers()
 	n.resetTimer()
 	return n
 }
@@ -132,7 +146,7 @@ func New(id int, peers []int, saved Saved, storage Storage, seed int64) *Node {
 func (n *Node) Tick() {
 	n.elapsed++
 	if n.Role != Leader {
-		if n.elapsed >= n.timeout {
+		if n.elapsed >= n.timeout && n.isMember(n.ID) {
 			n.startElection()
 		}
 		return
@@ -141,12 +155,12 @@ func (n *Node) Tick() {
 	// A leader that can't reach a majority may already have been replaced.
 	n.quorum++
 	if n.quorum >= maxTimeout {
-		if len(n.heard)+1 < n.majority() {
+		if n.count(n.heard) < n.majority() {
 			n.becomeFollower(n.Term)
 			n.resetTimer()
 			return
 		}
-		n.quorum, n.heard = 0, map[int]bool{}
+		n.quorum, n.heard = 0, map[int]bool{n.ID: true}
 	}
 	for p := range n.wait {
 		n.wait[p]--
@@ -159,6 +173,11 @@ func (n *Node) Tick() {
 // Step handles one message. The term rules are done here, so the on...
 // functions only ever see messages from the current term.
 func (n *Node) Step(m Message) {
+	if m.Type == VoteRequest && m.Term > n.Term && n.hasLeader() {
+		// The leader is fine. This is a node that was cut off or removed, and
+		// shouldn't get to interrupt everyone.
+		return
+	}
 	if m.Term > n.Term {
 		// Someone is ahead of us, so whatever we were doing is out of date.
 		n.becomeFollower(m.Term)
@@ -221,6 +240,10 @@ func (n *Node) becomeFollower(term int) {
 	n.votes = nil
 }
 
+func (n *Node) hasLeader() bool {
+	return n.Role == Leader || (n.leader != 0 && n.elapsed < minTimeout)
+}
+
 func (n *Node) resetTimer() {
 	n.elapsed = 0
 	n.timeout = minTimeout + n.rand.Intn(maxTimeout-minTimeout)
@@ -233,7 +256,7 @@ func (n *Node) send(m Message) {
 }
 
 func (n *Node) majority() int {
-	return (len(n.peers)+1)/2 + 1
+	return len(n.members)/2 + 1
 }
 
 func (n *Node) last() int {

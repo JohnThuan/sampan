@@ -25,9 +25,9 @@ func (d *disk) SaveLog(index int, entries []Entry) error {
 	return nil
 }
 
-func (d *disk) Compact(index, term int) error {
+func (d *disk) Compact(index, term int, members map[int]string) error {
 	d.saved.Log = append([]Entry(nil), d.saved.Log[index-d.saved.Base:]...)
-	d.saved.Base, d.saved.BaseTerm = index, term
+	d.saved.Base, d.saved.BaseTerm, d.saved.Members = index, term, members
 	return nil
 }
 
@@ -36,14 +36,22 @@ func (d *disk) Snapshot() (int, []byte, error) {
 	return d.saved.Applied, data, err
 }
 
-func (d *disk) Restore(index, term int, data []byte, keepRest bool) error {
-	if keepRest {
-		d.Compact(index, term)
-	} else {
-		d.saved.Log, d.saved.Base, d.saved.BaseTerm = nil, index, term
+func (d *disk) Restore(m Message, keepRest bool) error {
+	if !keepRest {
+		d.saved.Log, d.saved.Base = nil, m.Index
 	}
-	d.saved.Applied, d.state = index, nil
-	return json.Unmarshal(data, &d.state)
+	d.Compact(m.Index, m.LogTerm, m.Members)
+	d.saved.Applied, d.state = m.Index, nil
+	return json.Unmarshal(m.State, &d.state)
+}
+
+// group returns members 1 to size.
+func group(size int) map[int]string {
+	members := map[int]string{}
+	for id := 1; id <= size; id++ {
+		members[id] = "x"
+	}
+	return members
 }
 
 // network runs a set of nodes and can lose, delay, repeat and block messages.
@@ -65,6 +73,7 @@ type network struct {
 	proposed  int
 	compact   bool // drop applied entries now and then
 	restored  int
+	changed   int
 }
 
 func newNetwork(t *testing.T, size int, seed int64) *network {
@@ -74,7 +83,7 @@ func newNetwork(t *testing.T, size int, seed int64) *network {
 		down: map[int]bool{}, group: map[int]int{}, leaders: map[int]int{}, committed: map[int]string{},
 	}
 	for id := 1; id <= size; id++ {
-		net.disks[id] = &disk{}
+		net.disks[id] = &disk{saved: Saved{Members: group(size)}}
 		net.start(id)
 	}
 	return net
@@ -82,14 +91,8 @@ func newNetwork(t *testing.T, size int, seed int64) *network {
 
 // start boots a node from its disk, so everything in memory is lost.
 func (net *network) start(id int) {
-	var peers []int
-	for p := 1; p <= net.size; p++ {
-		if p != id {
-			peers = append(peers, p)
-		}
-	}
 	net.down[id] = false
-	net.nodes[id] = New(id, peers, net.disks[id].saved, net.disks[id], net.rand.Int63())
+	net.nodes[id] = New(id, net.disks[id].saved, net.disks[id], net.rand.Int63())
 }
 
 func (net *network) run(ticks int) {
@@ -132,7 +135,7 @@ func (net *network) after(id int) {
 	for d.saved.Applied < n.Commit {
 		d.saved.Applied++
 		e := n.Entry(d.saved.Applied)
-		d.state = append(d.state, fmt.Sprintf("%d:%s", e.Term, e.Data))
+		d.state = append(d.state, fmt.Sprintf("%d:%s%v", e.Term, e.Data, e.Members))
 		net.checkState(id, len(d.state)-1)
 	}
 	if net.compact && d.saved.Applied > n.Base() && net.rand.Intn(20) == 0 {
@@ -179,6 +182,30 @@ func (net *network) propose() {
 			n.Propose([]byte(fmt.Sprint("p", net.proposed)))
 			net.after(id)
 		}
+	}
+}
+
+// changeMembers has every leader try to add or remove a random node.
+func (net *network) changeMembers() {
+	net.t.Helper()
+	for id := 1; id <= net.size; id++ {
+		n := net.nodes[id]
+		if net.down[id] || n.Role != Leader {
+			continue
+		}
+		members, who := n.Members(), 1+net.rand.Intn(net.size)
+		if _, ok := members[who]; ok {
+			delete(members, who)
+		} else {
+			members[who] = "x"
+		}
+		if len(members) < 2 {
+			continue
+		}
+		if _, err := n.ProposeMembers(members); err == nil {
+			net.changed++
+		}
+		net.after(id)
 	}
 }
 
@@ -259,8 +286,8 @@ func TestSnapshotKeepsOnlyWhatMatches(t *testing.T) {
 		{1, 3}, // same entry 2 as ours, so entry 3 stays
 		{2, 2}, // different history, so everything goes
 	} {
-		d := &disk{saved: Saved{Term: 2, Log: []Entry{{Term: 1}, {Term: 1}, {Term: 1}}}}
-		n := New(1, []int{2, 3}, d.saved, d, 1)
+		d := &disk{saved: Saved{Term: 2, Members: group(3), Log: []Entry{{Term: 1}, {Term: 1}, {Term: 1}}}}
+		n := New(1, d.saved, d, 1)
 		n.Step(Message{Type: Snapshot, From: 2, To: 1, Term: 2, Index: 2, LogTerm: tc.term, State: []byte("[]")})
 		if n.last() != tc.last || len(d.saved.Log) != tc.last-2 {
 			t.Errorf("snapshot with term %d left %d entries on disk and last=%d, want last=%d",
@@ -269,13 +296,62 @@ func TestSnapshotKeepsOnlyWhatMatches(t *testing.T) {
 	}
 }
 
+func TestMemberChangeRules(t *testing.T) {
+	d := &disk{saved: Saved{Members: group(3)}}
+	n := New(1, d.saved, d, 1)
+	for n.Role != Candidate {
+		n.Tick()
+	}
+	n.Step(Message{Type: VoteReply, From: 2, Term: n.Term, OK: true})
+	n.Step(Message{Type: AppendReply, From: 2, Term: n.Term, Index: 1, OK: true})
+	if n.Role != Leader || n.Commit != 1 {
+		t.Fatalf("setup went wrong: %s, commit %d", n.Role, n.Commit)
+	}
+
+	if _, err := n.ProposeMembers(group(5)); err != errOneByOne {
+		t.Fatalf("adding two members at once: %v", err)
+	}
+	// Remove ourselves. That takes both of the others, since we don't count.
+	if _, err := n.ProposeMembers(map[int]string{2: "x", 3: "x"}); err != nil {
+		t.Fatal(err)
+	}
+	n.Step(Message{Type: AppendReply, From: 2, Term: n.Term, Index: 2, OK: true})
+	if n.Commit != 1 {
+		t.Fatal("a removed leader counted itself")
+	}
+	n.Step(Message{Type: AppendReply, From: 3, Term: n.Term, Index: 2, OK: true})
+	if n.Commit != 2 || n.Role == Leader {
+		t.Fatalf("commit %d, %s after being removed", n.Commit, n.Role)
+	}
+}
+
 // Random crashes, splits and message loss. after checks two rules on every
 // step: one leader per term, and nothing committed ever changes.
 func TestRandomFailures(t *testing.T) {
+	randomFailures(t, false)
+}
+
+// The same, while nodes also join and leave all the time.
+func TestRandomFailuresWithChangingMembers(t *testing.T) {
+	randomFailures(t, true)
+}
+
+func randomFailures(t *testing.T, changing bool) {
 	defer func(old int) { maxEntries = old }(maxEntries)
-	entries, elections, crashes, restored := 0, 0, 0, 0
+	entries, elections, crashes, restored, changed := 0, 0, 0, 0, 0
 	for seed := int64(1); seed <= 3000; seed++ {
 		net := newNetwork(t, 3+2*int(seed%2), seed)
+		if changing {
+			// Start with 2 of 5, and the others waiting to be added.
+			net = newNetwork(t, 5, seed)
+			for id := range net.disks {
+				net.disks[id].saved.Members = nil
+				if id <= 2 {
+					net.disks[id].saved.Members = group(2)
+				}
+				net.start(id)
+			}
+		}
 		net.messy = true
 		net.compact = seed%4 != 0
 		// Tiny messages leave followers half caught up, which is where the
@@ -295,21 +371,25 @@ func TestRandomFailures(t *testing.T) {
 			for j := 0; j < 5; j++ {
 				net.run(10)
 				net.propose()
+				if changing {
+					net.changeMembers()
+				}
 			}
 		}
 
-		// Heal everything. All nodes have to end up with the same log.
+		// Heal everything. All members have to end up with the same log.
 		net.messy, net.group = false, map[int]int{}
 		for id := 1; id <= net.size; id++ {
 			if net.down[id] {
 				net.start(id)
 			}
 		}
-		net.run(300)
-		net.leader()
+		net.run(400)
+		leader := net.leader()
 		net.propose()
 		net.run(50)
-		for id, n := range net.nodes {
+		for id := range net.nodes[leader].Members() {
+			n := net.nodes[id]
 			if n.Commit != len(net.committed) || n.last() != n.Commit || len(net.disks[id].state) != n.Commit {
 				t.Fatalf("seed %d: node %d stopped at %d of %d", seed, id, n.Commit, len(net.committed))
 			}
@@ -317,6 +397,8 @@ func TestRandomFailures(t *testing.T) {
 		entries += len(net.committed)
 		elections += len(net.leaders)
 		restored += net.restored
+		changed += net.changed
 	}
-	t.Logf("3000 runs: %d entries committed, %d leaders, %d crashes, %d snapshots restored", entries, elections, crashes, restored)
+	t.Logf("3000 runs: %d entries committed, %d leaders, %d crashes, %d snapshots restored, %d member changes",
+		entries, elections, crashes, restored, changed)
 }
