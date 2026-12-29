@@ -16,6 +16,16 @@ Date: Dec 27, 2026. Load: `cmd/load`, 200 requests/s, a new connection each time
 | Node killed, 1 of 3 copies on it | 3,000 | 1 | |
 | Node goes silent (packets dropped) | 3,000 | 0 | slowest request about 300 ms, the dial timeout |
 
+**twistd on the cluster:** 2 copies on 3 nodes, 20 real cube solves per second, every answer checked. The image was put together by hand, not with twistd's own Dockerfile.
+
+| Test | Solves | Errors | Wrong answers |
+|---|---|---|---|
+| Nothing broken | 200 | 0 | 0 |
+| Drain a node | 500 | 0 | 0 |
+| Rolling update | 600 | 0 | 0 |
+| Leading control plane killed | 300 | 0 | 0 |
+| Node killed, 1 of 2 copies on it | 400 | 0 | 0 |
+
 | Other | Result |
 |---|---|
 | Latency through the LB, 300/s | p50 about 0.95 ms, against 0.73 ms direct |
