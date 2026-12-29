@@ -296,12 +296,33 @@ func TestSnapshotKeepsOnlyWhatMatches(t *testing.T) {
 	}
 }
 
+func TestVoteRules(t *testing.T) {
+	d := &disk{saved: Saved{Term: 1, Members: group(3), Log: []Entry{{Term: 1}}}}
+	n := New(1, d.saved, d, 1)
+	ask := func(from, index int) bool {
+		n.Outbox()
+		n.Step(Message{Type: VoteRequest, From: from, To: 1, Term: 2, Index: index, LogTerm: index})
+		return n.Outbox()[0].OK
+	}
+	if ask(2, 0) {
+		t.Fatal("voted for a node that's missing an entry")
+	}
+	if !ask(2, 1) || !ask(2, 1) {
+		t.Fatal("no vote, or a different answer the second time")
+	}
+	n = New(1, d.saved, d, 1)
+	if ask(3, 1) {
+		t.Fatal("voted twice in one term by restarting")
+	}
+}
+
 func TestMemberChangeRules(t *testing.T) {
 	d := &disk{saved: Saved{Members: group(3)}}
 	n := New(1, d.saved, d, 1)
 	for n.Role != Candidate {
 		n.Tick()
 	}
+	n.Step(Message{Type: PreVoteReply, From: 2, Term: n.Term, OK: true})
 	n.Step(Message{Type: VoteReply, From: 2, Term: n.Term, OK: true})
 	n.Step(Message{Type: AppendReply, From: 2, Term: n.Term, Index: 1, OK: true})
 	if n.Role != Leader || n.Commit != 1 {
@@ -338,13 +359,14 @@ func TestRandomFailuresWithChangingMembers(t *testing.T) {
 
 func randomFailures(t *testing.T, changing bool) {
 	defer func(old int) { maxEntries = old }(maxEntries)
+	const runs = 3000
 	entries, elections, crashes, restored, changed := 0, 0, 0, 0, 0
-	for seed := int64(1); seed <= 3000; seed++ {
+	for seed := int64(1); seed <= runs; seed++ {
 		net := newNetwork(t, 3+2*int(seed%2), seed)
 		if changing {
 			// Start with 2 of 5, and the others waiting to be added.
 			net = newNetwork(t, 5, seed)
-			for id := range net.disks {
+			for id := 1; id <= net.size; id++ {
 				net.disks[id].saved.Members = nil
 				if id <= 2 {
 					net.disks[id].saved.Members = group(2)
@@ -399,6 +421,6 @@ func randomFailures(t *testing.T, changing bool) {
 		restored += net.restored
 		changed += net.changed
 	}
-	t.Logf("3000 runs: %d entries committed, %d leaders, %d crashes, %d snapshots restored, %d member changes",
-		entries, elections, crashes, restored, changed)
+	t.Logf("%d runs: %d entries committed, %d leaders, %d crashes, %d snapshots restored, %d member changes",
+		runs, entries, elections, crashes, restored, changed)
 }

@@ -19,11 +19,13 @@ const (
 type MsgType string
 
 const (
-	VoteRequest MsgType = "vote request"
-	VoteReply   MsgType = "vote reply"
-	Append      MsgType = "append" // also the heartbeat, when it has no entries
-	AppendReply MsgType = "append reply"
-	Snapshot    MsgType = "snapshot" // answered with an AppendReply
+	PreVoteRequest MsgType = "pre-vote request"
+	PreVoteReply   MsgType = "pre-vote reply"
+	VoteRequest    MsgType = "vote request"
+	VoteReply      MsgType = "vote reply"
+	Append         MsgType = "append" // also the heartbeat, when it has no entries
+	AppendReply    MsgType = "append reply"
+	Snapshot       MsgType = "snapshot" // answered with an AppendReply
 )
 
 type Entry struct {
@@ -39,7 +41,7 @@ type Message struct {
 	To   int     `json:"to"`
 	Term int     `json:"term"`
 
-	// VoteRequest: the candidate's last entry.
+	// VoteRequest and PreVoteRequest: the candidate's last entry.
 	// Append: the entry right before Entries.
 	// AppendReply: how far the logs match, or where to try next.
 	// Snapshot: the last entry it covers.
@@ -108,6 +110,7 @@ type Node struct {
 	base    int
 	leader  int // who we last heard from as leader, 0 if we gave up on them
 	votes   map[int]bool
+	asking  bool // a candidate still in the pre-vote
 	elapsed int
 	timeout int
 
@@ -147,7 +150,7 @@ func (n *Node) Tick() {
 	n.elapsed++
 	if n.Role != Leader {
 		if n.elapsed >= n.timeout && n.isMember(n.ID) {
-			n.startElection()
+			n.startPreVote()
 		}
 		return
 	}
@@ -173,7 +176,7 @@ func (n *Node) Tick() {
 // Step handles one message. The term rules are done here, so the on...
 // functions only ever see messages from the current term.
 func (n *Node) Step(m Message) {
-	if m.Type == VoteRequest && m.Term > n.Term && n.hasLeader() {
+	if (m.Type == VoteRequest || m.Type == PreVoteRequest) && m.Term > n.Term && n.hasLeader() {
 		// The leader is fine. This is a node that was cut off or removed, and
 		// shouldn't get to interrupt everyone.
 		return
@@ -185,6 +188,8 @@ func (n *Node) Step(m Message) {
 	if m.Term < n.Term {
 		// They're behind. Replying with our term makes them catch up.
 		switch m.Type {
+		case PreVoteRequest:
+			n.send(Message{Type: PreVoteReply, To: m.From})
 		case VoteRequest:
 			n.send(Message{Type: VoteReply, To: m.From})
 		case Append, Snapshot:
@@ -194,10 +199,14 @@ func (n *Node) Step(m Message) {
 	}
 
 	switch m.Type {
+	case PreVoteRequest:
+		n.onPreVoteRequest(m)
+	case PreVoteReply:
+		n.onVoteReply(m, true)
 	case VoteRequest:
 		n.onVoteRequest(m)
 	case VoteReply:
-		n.onVoteReply(m)
+		n.onVoteReply(m, false)
 	case Append:
 		n.onAppend(m)
 	case AppendReply:

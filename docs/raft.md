@@ -17,6 +17,7 @@ tick 33   3 has 2 of 3 votes, so it's the leader
 
 - **Terms** go up with every election, so an old message or an old leader is easy to spot.
 - **One vote per term.** Two leaders in one term would need two majorities, and any two majorities share a node that only voted once.
+- **Pre-vote.** Before a real election, a node asks "would you vote for me?". Without this, a node that can't win still keeps raising the term, and voting for itself each time. A random test once got stuck that way: a node with an outdated list of members kept using up its own vote, which was the one the right candidate needed.
 - **Random timeouts,** or everyone would stand at the same moment, vote for themselves, and nobody would win.
 
 ## Copying the log (`replicate.go`)
@@ -72,7 +73,7 @@ Make one change, run `go test ./internal/raft`, and explain why it fails before 
 | Break this | In |
 |---|---|
 | Set `free` to `true` | `onVoteRequest` |
-| Ignore `upToDate` | `onVoteRequest` |
+| Ignore `upToDate` | `onVoteRequest` (the pre-vote alone isn't enough) |
 | Delete `n.saveVote()` | `onVoteRequest` |
 | Skip the `term != m.LogTerm` check | `onAppend` |
 | Use `n.last()` instead of `match` for `Commit` | `onAppend` |
@@ -83,5 +84,4 @@ Then delete the body of `election.go` and write it again yourself.
 
 ## What's missing
 
-- **Pre-vote:** a node that was cut off comes back with a high term. The others ignore its vote requests while they have a leader, but the leader steps down once it sees that term, so there's still one extra election. It costs a second or two.
 - **Learners:** a new member counts toward the majority before it has caught up. Adding one while another is down can stall changes until it has.
