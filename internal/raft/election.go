@@ -1,82 +1,49 @@
 package raft
 
-// startPreVote asks if we'd win an election before really calling one. A node
-// that can't win then never raises the term, which would interrupt the others
-// or use up its own vote.
-func (n *Node) startPreVote() {
-	n.Role = Candidate
-	n.asking = true
-	n.leader = 0
-	n.votes = map[int]bool{n.ID: true}
-	n.resetTimer()
-	n.askForVotes(PreVoteRequest)
-	n.countVotes()
-}
-
-// onPreVoteRequest is only a question, so nothing changes on our side.
-func (n *Node) onPreVoteRequest(m Message) {
-	n.send(Message{Type: PreVoteReply, To: m.From, OK: n.upToDate(m) && !n.hasLeader()})
-}
-
-func (n *Node) askForVotes(kind MsgType) {
-	for _, p := range n.peers {
-		n.send(Message{Type: kind, To: p, Index: n.last(), LogTerm: n.Entry(n.last()).Term})
-	}
-}
-
-// upToDate reports whether the sender's log is at least as new as ours.
-func (n *Node) upToDate(m Message) bool {
-	ours := n.Entry(n.last()).Term
-	return m.LogTerm > ours || (m.LogTerm == ours && m.Index >= n.last())
-}
-
-// startElection asks everyone for their vote in a new term.
+// Step 1. Run for leader in a new term.
+//
+// Before asking anyone, update this node: Role, asking (false), leader (0),
+// Term, VotedFor and votes. Who does a candidate vote for? Then save the vote
+// and reset the timer.
+//
+// After that, askForVotes(VoteRequest) and countVotes().
 func (n *Node) startElection() {
-	n.asking = false
-	n.Term++
-	n.VotedFor = n.ID
-	n.votes = map[int]bool{n.ID: true}
-	n.saveVote()
-	n.resetTimer()
-	n.askForVotes(VoteRequest)
-	n.countVotes()
 }
 
-// onVoteRequest gives out at most one vote per term, and only to a node
-// whose log is at least as up to date as ours. Committed entries are on a
-// majority, so a candidate that's missing one can't win.
+// Also step 1. Send this kind of message to everyone in n.peers, with Index
+// and LogTerm set to our last entry. n.last() is its index, n.Entry(i) gets it.
+func (n *Node) askForVotes(kind MsgType) {
+}
+
+// Step 2. Is the sender's log at least as new as ours?
+//
+// A higher last term wins. If the terms are the same, the longer log wins.
+func (n *Node) upToDate(m Message) bool {
+	return false
+}
+
+// Also step 2. Decide if m.From gets our vote, and always send a VoteReply.
+//
+// One vote per term, and only for a node that's up to date. What if the same
+// node asks twice? What has to happen before we reply yes, in case we crash
+// right after? And should we still be about to start our own election?
 func (n *Node) onVoteRequest(m Message) {
-	free := n.VotedFor == 0 || n.VotedFor == m.From
-	ok := free && n.upToDate(m)
-	if ok {
-		if n.VotedFor == 0 {
-			n.VotedFor = m.From
-			n.saveVote()
-		}
-		n.resetTimer()
-	}
-	n.send(Message{Type: VoteReply, To: m.From, OK: ok})
 }
 
+// Step 3. Count a yes. pre is true if it answers a pre-vote (ignore the reply
+// if that's not what we're asking for right now).
+//
+// Replies can come twice, or after the election is already over.
 func (n *Node) onVoteReply(m Message, pre bool) {
-	if n.Role != Candidate || n.asking != pre || !m.OK {
-		return
-	}
-	n.votes[m.From] = true
-	n.countVotes()
 }
 
+// Also step 3. With a majority, become leader. In step 4 there's one more
+// case here. n.count(n.votes) only counts votes from current members.
 func (n *Node) countVotes() {
-	if n.count(n.votes) < n.majority() {
-		return
-	}
-	if n.asking {
-		n.startElection()
-	} else {
-		n.becomeLeader()
-	}
 }
 
+// This one is given, since it's mostly setting up the leader's lists. Be able
+// to say why it adds an empty entry, though.
 func (n *Node) becomeLeader() {
 	n.Role = Leader
 	n.votes = nil
@@ -85,8 +52,19 @@ func (n *Node) becomeLeader() {
 	for _, p := range n.peers {
 		n.next[p] = n.last() + 1
 	}
-	// Entries from older terms only count as committed once one from this
-	// term is on top of them, so add an empty one right away.
 	n.first = n.last() + 1
 	n.append(Entry{})
+}
+
+// Step 4. Ask "would you vote for me?" before a real election.
+//
+// Like startElection, but asking is true, and Term and VotedFor don't change.
+// A majority of yes answers then starts the real election.
+func (n *Node) startPreVote() {
+	n.startElection() // replace this
+}
+
+// Also step 4. Answer a pre-vote with a PreVoteReply. Nothing on this node
+// changes. Say no if we still have a leader (n.hasLeader()).
+func (n *Node) onPreVoteRequest(m Message) {
 }
