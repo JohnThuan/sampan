@@ -41,6 +41,8 @@ On Linux or WSL2 with Docker, this starts three control planes and three nodes o
 ./chaos/local.sh
 ```
 
+To keep one running in the background instead, use `deploy/home.sh up`. It can also kill a node and bring it back.
+
 By hand, with one terminal for each of the first four:
 
 ```
